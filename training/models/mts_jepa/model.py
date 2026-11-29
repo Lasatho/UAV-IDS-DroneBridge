@@ -137,6 +137,10 @@ class MTSJEPA(AnomalyDetectionModel):
         ac_recon_norm: dict | None = None,
         ac_use_action: bool = True,
         ac_one_way_radio: bool = True,
+        ac_var_head: bool = False,
+        ac_heads: bool = False,
+        ac_head_weight: float = 0.1,
+        ac_head_seed: int = 0,
     ):
         super().__init__(num_features, window_length)
         assert window_length % patch_length == 0, \
@@ -408,6 +412,77 @@ class MTSJEPA(AnomalyDetectionModel):
                 raise ValueError("ac_recon_norm scale must be > 0")
             self.register_buffer("ac_rn_med", torch.tensor(ac_recon_norm["med"], dtype=torch.float32), persistent=False)
             self.register_buffer("ac_rn_scale", torch.tensor(ac_recon_norm["scale"], dtype=torch.float32), persistent=False)
+        self._init_ac_stage2(ac_var_head, ac_heads, ac_head_weight, ac_head_seed, embed_dim)
+
+    def _init_ac_stage2(self, var_head, heads, head_weight, seed, embed_dim):
+        """MTS-JEPA-AC stage 2 (opt-in, defaults = stage 1; Vault Training/entwurf_mts_jepa_ac 3.5, 3.6, approved Lasse
+        2026-11-28 E4 and 2026-11-29 "Stufe 2 für beide"). All new heads are initialised in a forked RNG with their own
+        seed (ac_head_seed), so the global RNG and the stage-1 parameters stay as without them (paired comparison).
+        ac_var_head: per group a head (D -> 64 -> 1) on the DETACHED predictions -> log-variance of the token error per
+          horizon, trained with the NLL on the DETACHED error of the valid tokens (the JEPA learns as without it);
+          head_scores()["tok_nll"] = mean NLL, a latent score normalized with the predicted spread.
+        ac_heads: action surprise and inverse dynamics (weight ac_head_weight).
+          surprise: the horizon-1 query of the action group sees the commands only up to patch m - 1 (stage 1), its
+            token error and its value-space reconstruction error are the surprise scores (no new parameters).
+          inverse dynamics: a head predicts the action values of patch m (model input space) from the tokens of the
+            physical non-action groups at patches m - 1 and m of the ONLINE encoder with the target attention (causal,
+            each group only within itself, so no command leaks in through the servo tokens), MSE; it trains the online
+            encoder as an auxiliary task (as PLDM). head_scores()["inv"] = its squared residual."""
+        self.ac_var_on, self.ac_heads_on, self.ac_head_weight = bool(var_head), bool(heads), float(head_weight)
+        if not (self.ac_var_on or self.ac_heads_on):
+            return
+        if not getattr(self, "ac", False):
+            raise ValueError("ac_var_head / ac_heads need ac")
+        names = list(self.group_names); G = self.n_groups
+        radio = [g in ("radio_up", "radio_down") for g in names]
+        self.ac_inv_groups = [g for g in range(G) if g != self.ac_a and not radio[g]]
+        n_act = len(getattr(self, f"gidx_{self.ac_a}")) * self.patch_length
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed))
+            if self.ac_var_on:
+                self.ac_vhead = nn.ModuleList(nn.Sequential(nn.Linear(embed_dim, 64), nn.GELU(), nn.Linear(64, 1))
+                                              for _ in range(G))
+            if self.ac_heads_on:
+                k = 2 * len(self.ac_inv_groups) * embed_dim
+                self.ac_inv_head = nn.Sequential(nn.Linear(k, 2 * embed_dim), nn.GELU(), nn.Linear(2 * embed_dim, n_act))
+
+    def _ac_var_lv(self, preds: torch.Tensor) -> torch.Tensor:
+        """log-variance (B, H, N, G) of the token error from the detached predictions (B, H, N, G, D)."""
+        return torch.stack([self.ac_vhead[g](preds[:, :, :, g].detach().float()).squeeze(-1)
+                            for g in range(self.n_groups)], -1).clamp(-10.0, 8.0)
+
+    def _ac_inv_err(self, batch: torch.Tensor) -> torch.Tensor:
+        """Squared residual (B, N-1, P*A) of the inverse-dynamics head for patches m = 1..N-1."""
+        B, N, G = batch.shape[0], self.num_patches, self.n_groups
+        tok = self._group_tokens(batch, target=False).reshape(B, N * G, -1)
+        on = self.context_encoder(tok, mask=self._tgt_attn()).view(B, N, G, -1)[:, :, self.ac_inv_groups]
+        inp = torch.cat([on[:, :-1].flatten(2), on[:, 1:].flatten(2)], dim=-1)            # (B, N-1, 2*Gi*D)
+        a = self.model_input(batch)[:, :, getattr(self, f"gidx_{self.ac_a}")]            # (B, T, A)
+        a = a.reshape(B, N, self.patch_length * a.shape[-1])[:, 1:]
+        return (self.ac_inv_head(inp) - a) ** 2
+
+    @torch.no_grad()
+    def head_scores(self, batch: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Window scores (B,) of stage 2 (nothing hidden, patches >= 1): tok_nll (ac_var_head), surprise_tok and
+        surprise_rec (horizon-1 token / reconstruction error of the action group), inv (inverse dynamics)."""
+        self.eval(); out = {}
+        err, preds, _ = self._ac_errors(batch)
+        v = self.ac_valid.unsqueeze(0).float()
+        if self.ac_var_on:
+            lv = self._ac_var_lv(preds); nll = 0.5 * (lv + err * torch.exp(-lv))
+            out["tok_nll"] = (nll * v).sum((1, 2, 3)) / v.sum((1, 2, 3))
+        if self.ac_heads_on:
+            out["surprise_tok"] = err[:, 0, 1:, self.ac_a].mean(1)
+            if self.recon_weight > 0:  # value-space surprise needs the reconstruction head
+                se = (self.recon_from_pred(preds[:, 0]) - self.model_input(batch)).pow(2)
+                B, N, P = batch.shape[0], self.num_patches, self.patch_length
+                idx = getattr(self, f"gidx_{self.ac_a}")
+                se = se.reshape(B, N, P, -1).mean(2)[:, 1:, idx]
+                if getattr(self, "ac_score", "token") == "recon_norm":
+                    se = (se - self.ac_rn_med[idx]) / self.ac_rn_scale[idx]
+                out["surprise_rec"] = se.mean((1, 2))
+            out["inv"] = self._ac_inv_err(batch).mean((1, 2))
+        return out
 
     # ------------------------------------------------------------------
     # MTS-JEPA-AC (stage 1, Vault Training/entwurf_mts_jepa_ac, approved Lasse 2026-11-26)
@@ -532,6 +607,12 @@ class MTSJEPA(AnomalyDetectionModel):
             out["vc_var"] = var.detach(); out["vc_cov"] = cov.detach()
         if self.inv_weight > 0 and self.training:
             inv = self.inv_term(batch); out["loss"] = out["loss"] + self.inv_weight * inv; out["inv"] = inv.detach()
+        if getattr(self, "ac_var_on", False):  # stage 2: variance head on detached predictions and errors
+            lv = self._ac_var_lv(preds); nll = (0.5 * (lv + err.detach() * torch.exp(-lv)))[v].mean()
+            out["loss"] = out["loss"] + nll; out["var_nll"] = nll.detach()
+        if getattr(self, "ac_heads_on", False):  # stage 2: inverse dynamics as auxiliary task
+            ie = self._ac_inv_err(batch).mean()
+            out["loss"] = out["loss"] + self.ac_head_weight * ie; out["inv_dyn"] = ie.detach()
         return out
 
     @torch.no_grad()

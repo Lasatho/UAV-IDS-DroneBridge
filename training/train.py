@@ -325,7 +325,8 @@ def _window_level_options(cfg, name, loaders, norm, stateful) -> None:
     wr = bool(cfg["data"].get("window_relative", False)) and not mcfg.get("window_relative")
     lw = name == "rssm" and str(mcfg.get("loss_weight", "none")) != "none" and not mcfg.get("loss_weights")
     inv = name == "mts_jepa" and mcfg.get("inv_noise_scale", "none") == "step" and mcfg.get("inv_noise_sd") is None
-    if not (wr or lw or inv):
+    vf = name == "rssm" and bool(mcfg.get("hetero_decoder")) and not mcfg.get("var_floor")
+    if not (wr or lw or inv or vf):
         return
     if stateful:
         raise NotImplementedError("window_relative / loss_weight / inv_noise_scale are implemented for windows only")
@@ -353,6 +354,15 @@ def _window_level_options(cfg, name, loaders, norm, stateful) -> None:
         mcfg["inv_noise_sd"] = [float(v) for v in sdi]
         logger.info("inv_noise_scale step: step sd min %.3g, median %.3g, max %.3g (%s), %d constant channels without noise",
                     sdi[sdi > 0].min(), np.median(sdi[sdi > 0]), sdi.max(), cols[int(np.argmax(sdi))], int((sdi == 0).sum()))
+    if vf:
+        # model.rssm.hetero_decoder (stage 2): variance floor per channel = noise floor of the normal data in model input
+        # space, robust white-noise estimate from the second difference within windows (sd = 1.4826 MAD / sqrt 6, smooth
+        # motion has almost no second difference), at least 1e-6 (constant channels)
+        d2 = (x[:, 2:] - 2 * x[:, 1:-1] + x[:, :-2]).reshape(-1, x.shape[-1]).abs().median(0).values.numpy().astype(np.float64)
+        fl = np.maximum((1.4826 * d2 / np.sqrt(6.0)) ** 2, 1e-6)
+        mcfg["var_floor"] = [float(v) for v in fl]
+        logger.info("var_floor (noise floor): sd min %.3g, median %.3g, max %.3g (%s), %d channels at 1e-3", np.sqrt(fl.min()),
+                    np.sqrt(np.median(fl)), np.sqrt(fl.max()), cols[int(np.argmax(fl))], int((fl <= 1e-6).sum()))
     if lw:
         ok = sd > 1e-6
         w = np.ones_like(sd)

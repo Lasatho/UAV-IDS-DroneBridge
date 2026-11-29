@@ -145,6 +145,13 @@ class RSSM(AnomalyDetectionModel):
         ac: bool = False,
         ac_action_group: str = "SERVO_OUTPUT_RAW",
         ac_radio_groups: list[str] | None = None,
+        overshoot_loss: str = "mse",
+        overshoot_huber_delta: float = 1.0,
+        hetero_decoder: bool = False,
+        var_floor: list[float] | None = None,
+        ac_heads: bool = False,
+        ac_head_weight: float = 0.1,
+        ac_head_seed: int = 0,
     ):
         super().__init__(num_features, window_length)
         if free_nats_mode not in ("step", "dim"):
@@ -323,6 +330,60 @@ class RSSM(AnomalyDetectionModel):
             self.var_head = (_mlp(deterministic_dim + stochastic_dim + extra, hidden_dim, num_features)
                              if self.predict_var else None)
         self._init_ac(ac, ac_action_group, ac_radio_groups)
+        self._init_stage2(overshoot_loss, overshoot_huber_delta, hetero_decoder, var_floor, ac_heads, ac_head_weight,
+                          deterministic_dim, hidden_dim, ac_head_seed)
+
+    def _init_stage2(self, overshoot_loss, huber_delta, hetero, var_floor, heads, head_weight, det_dim, hid_dim,
+                     head_seed=0):
+        """RSSM-AC stage 2 (opt-in, defaults = stage 1 behaviour; Vault Training/entwurf_rssm_ac 3.1, 3.3, 3.4,
+        approved Lasse 2026-11-28 E4 and 2026-11-29 "Stufe 2 für beide").
+        Multi-step loss (3.3): the existing observation overshooting (overshoot_horizon, overshoot_obs_weight, b2), with
+        ac the prior rollout gets the observed actions a_{s+d-1} as in _rollout; overshoot_loss "huber" (delta
+        overshoot_huber_delta, on the loss-weighted error) instead of the squared error against the outlier of b2_01.
+        Heteroscedastic decoder (3.4, hetero_decoder, needs predict_var): the variance head is trained jointly with the
+        mean; the reconstruction loss is the Gaussian NLL of the posterior prediction (instead of the weighted MSE) and the
+        log variance has a lower bound per channel, var_floor (noise floor of the normal data in model input space,
+        computed by train.py). The prior NLL term keeps its detached features and mean (calibration of the score only).
+        Heads (3.1, ac_heads, needs ac): action surprise A(h_t) -> a_t (the command predicted from the flight so far,
+        before a_t enters the state) and inverse dynamics I(h_{t-1}, e_t^-a) -> a_{t-1} with e_t^-a the observation
+        embedding with the action group hidden (the head cannot read the command from the servo channels); both
+        trained with the MSE on the normalized actions (weight ac_head_weight), initialised in their own RNG stream
+        (ac_head_seed), scores in head_scores()."""
+        if overshoot_loss not in ("mse", "huber"):
+            raise ValueError(f"overshoot_loss must be 'mse' or 'huber', got {overshoot_loss!r}")
+        if huber_delta <= 0:
+            raise ValueError("overshoot_huber_delta > 0 required")
+        self.overshoot_loss, self.overshoot_huber_delta = overshoot_loss, float(huber_delta)
+        self.hetero_decoder = bool(hetero)
+        if self.hetero_decoder:
+            if not self.predict_var:
+                raise ValueError("hetero_decoder needs predict_var (the variance head)")
+            if self.var_head_isolated:
+                raise ValueError("hetero_decoder trains the head with the model; var_head_isolated must be off")
+        if var_floor is not None:
+            if len(var_floor) != self.num_features or min(var_floor) <= 0:
+                raise ValueError("var_floor needs one positive variance per feature")
+            self.register_buffer("var_logfloor", torch.log(torch.tensor(var_floor, dtype=torch.float32)), persistent=False)
+        else:
+            self.var_logfloor = None
+        if self.hetero_decoder and self.var_logfloor is None:
+            raise ValueError("hetero_decoder needs var_floor (set by train.py)")
+        self.ac_heads, self.ac_head_weight = bool(heads), float(head_weight)
+        if self.ac_heads:
+            if not getattr(self, "ac", False):
+                raise ValueError("ac_heads needs ac")
+            n_a = len(self.ac_act_idx)
+            with torch.random.fork_rng(devices=[]):  # own RNG stream: global RNG as without the heads (paired runs)
+                torch.manual_seed(int(head_seed))
+                self.act_head = _mlp(det_dim, hid_dim, n_a)
+                self.inv_head = _mlp(det_dim + hid_dim, hid_dim, n_a)
+            gm = torch.zeros(1, self.n_groups, dtype=torch.bool)
+            gm[0, list(self.group_names).index(self.ac_action_group)] = True
+            self.register_buffer("ac_act_gmask", gm, persistent=False)
+
+    def _logvar(self, feat: torch.Tensor) -> torch.Tensor:
+        lv = self.var_head(feat).clamp(-10.0, 8.0)
+        return lv if self.var_logfloor is None else torch.maximum(lv, self.var_logfloor)
 
     def _init_ac(self, ac, action_group, radio_groups):
         """ac (opt-in, RSSM-AC stage 1, Vault Training/entwurf_rssm_ac, approved Lasse 2026-11-26):
@@ -334,12 +395,11 @@ class RSSM(AnomalyDetectionModel):
         independent of the radio; the radio channels are predicted as their own previous value plus the change the
         physical state explains (predict_increment). Group masking from a random step: group_mask_start_max."""
         self.ac = bool(ac)
+        self.ac_action_group = action_group
         if not self.ac:
             return
         if not self.groups or not self.group_names:
             raise ValueError("ac needs groups with group_names (group_mask_prob > 0)")
-        if self.overshoot_horizon > 0:
-            raise ValueError("ac stage 1 does not combine with overshooting (prior rollout without actions)")
         if not self.predict_increment:
             raise ValueError("ac needs predict_increment (radio = own previous value + explained change)")
         names = list(self.group_names)
@@ -474,7 +534,7 @@ class RSSM(AnomalyDetectionModel):
             h, z = state
 
         recon_prior, recon_post = [], []
-        logvars = []
+        logvars, logvars_post = [], []
         kls_dyn, kls_rep = [], []
         hs, zs = [], []  # return_latents: h_t and the posterior z_t per step (diagnostics, tune_metric.py)
         mqs, lqs = [], []  # return_latents: posterior mean / log std per step (overshooting targets)
@@ -556,7 +616,10 @@ class RSSM(AnomalyDetectionModel):
                 dec_prior = self.decoder(feat_prior)
                 dec_post = self.decoder(torch.cat([h, z_post], dim=-1))
             if self.var_head is not None:
-                logvars.append(self.var_head(feat_prior.detach()).clamp(-10.0, 8.0))
+                logvars.append(self._logvar(feat_prior.detach()))
+                if getattr(self, "hetero_decoder", False):  # stage 2: posterior log variance, trained with the model
+                    logvars_post.append(self._logvar(torch.cat([h, z_post, ex], dim=-1) if self.hidden_base == "own_input"
+                                                     else torch.cat([h, z_post], dim=-1)))
             if self.predict_increment:
                 if t > 0:
                     prev = x[:, t - 1]
@@ -586,12 +649,14 @@ class RSSM(AnomalyDetectionModel):
             "state": (h, z),
             "x": x,  # the window as the model sees it (window_relative applied); residuals refer to it
             **({"logvar_prior": torch.stack(logvars, dim=1)} if logvars else {}),
+            **({"logvar_post": torch.stack(logvars_post, dim=1)} if logvars_post else {}),
             **({"h": torch.stack(hs, dim=1), "z": torch.stack(zs, dim=1),
                 "mu_q": torch.stack(mqs, dim=1), "ls_q": torch.stack(lqs, dim=1)} if return_latents else {}),
             **({"kl_dyn_fb": torch.stack(kls_dyn_fb, dim=1), "kl_rep_fb": torch.stack(kls_rep_fb, dim=1)} if fb else {}),
         }
 
-    def _overshoot(self, out: dict, starts: torch.Tensor, horizon: int, sample: bool) -> dict[str, torch.Tensor]:
+    def _overshoot(self, out: dict, starts: torch.Tensor, horizon: int, sample: bool,
+                   gmask: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
         """Prior rollout of `horizon` steps from the filter state at each start step s (levers b1/b2, see module
         docstring). out: _rollout(..., return_latents=True). starts: (K,) long, s + horizon < T. sample: z from the
         prior drawn (training) or its mean. Returns kl (B, K, D) = KL(sg(q_{s+d}) || p_{s+d|s}) and pred (B, K, D, F)
@@ -603,8 +668,18 @@ class RSSM(AnomalyDetectionModel):
         prev = x[:, starts].reshape(B * K, F_) if self.predict_increment else None
         ex = x.new_zeros(B * K, F_ + self.n_groups) if self.hidden_base == "own_input" else None
         kls, preds = [], []
+        ac_on = getattr(self, "ac", False)
+        if ac_on:  # stage 2: the rollout gets the observed actions a_{s+d-1}, zeroed while the action group is hidden
+            a_hid = ((gmask.float() @ self.group_member).clamp(max=1.0).bool()[:, self.ac_act_idx]
+                     .repeat_interleave(K, dim=0) if gmask is not None else None)
         for d in range(1, horizon + 1):
-            h = self.gru(z, h)
+            if ac_on:
+                a = x[:, starts + d - 1][:, :, self.ac_act_idx].reshape(B * K, -1)
+                if a_hid is not None:
+                    a = torch.where(a_hid, torch.zeros_like(a), a)
+                h = self.gru(torch.cat([z, a], dim=-1), h)
+            else:
+                h = self.gru(z, h)
             mu_p, ls_p = self._split_stats(self.prior_net(h))
             z = mu_p + ls_p.exp() * torch.randn_like(mu_p) if sample else mu_p
             tq = starts + d
@@ -640,8 +715,13 @@ class RSSM(AnomalyDetectionModel):
         gstart = self.sample_group_start(gmask)
         self.last_gmask = gmask  # diagnostics (train.py training.spike_dump_threshold)
         os_on = self.overshoot_horizon > 0
-        out = self._rollout(batch, use_posterior=True, gmask=gmask, return_latents=os_on, gstart=gstart)
-        recon_loss = self._recon_loss(out["recon_post"], out["x"])
+        heads_on = getattr(self, "ac_heads", False)
+        out = self._rollout(batch, use_posterior=True, gmask=gmask, return_latents=os_on or heads_on, gstart=gstart)
+        if getattr(self, "hetero_decoder", False):  # stage 2: Gaussian NLL of the posterior prediction (mean and variance)
+            lv = out["logvar_post"]
+            recon_loss = (0.5 * (lv + (out["recon_post"] - out["x"]) ** 2 * torch.exp(-lv))).mean()
+        else:
+            recon_loss = self._recon_loss(out["recon_post"], out["x"])
         if self.recon_mode_balance and gmask is not None and bool(gmask.any()):
             recon_loss = self._recon_loss_balanced(out["recon_post"], out["x"], gmask, gstart, recon_loss)
         # Free nats applied per element, before averaging: each (batch,
@@ -667,17 +747,54 @@ class RSSM(AnomalyDetectionModel):
         if os_on:  # overshooting (levers b1/b2)
             T = out["x"].shape[1]; D = self.overshoot_horizon
             starts = torch.randperm(T - D, device=batch.device)[: self.overshoot_starts]
-            os_ = self._overshoot(out, starts, D, sample=self.training)
+            os_ = self._overshoot(out, starts, D, sample=self.training, gmask=gmask)
             if self.overshoot_kl_weight > 0:
                 os_kl = torch.clamp(os_["kl"], min=self.overshoot_free_nats).mean()
                 loss = loss + self.overshoot_kl_weight * os_kl; res["os_kl"] = os_kl.detach()
             if self.overshoot_obs_weight > 0:
                 tgt = out["x"][:, starts.unsqueeze(1) + torch.arange(1, D + 1, device=batch.device)]  # (B, K, D, F)
-                err = (os_["pred"] - tgt) ** 2
-                os_obs = (err * self.loss_w).mean() if self.loss_w is not None else err.mean()
+                if getattr(self, "overshoot_loss", "mse") == "huber":  # stage 2: Huber on the loss-weighted error
+                    r = os_["pred"] - tgt
+                    if self.loss_w is not None:
+                        r = r * self.loss_w.sqrt()
+                    os_obs = F.huber_loss(r, torch.zeros_like(r), delta=self.overshoot_huber_delta)
+                else:
+                    err = (os_["pred"] - tgt) ** 2
+                    os_obs = (err * self.loss_w).mean() if self.loss_w is not None else err.mean()
                 loss = loss + self.overshoot_obs_weight * os_obs; res["os_obs"] = os_obs.detach()
             res["loss"] = loss
+        if heads_on:  # stage 2: action surprise and inverse dynamics heads
+            hl = self._head_errors(out, gmask)
+            l_act, l_inv = hl["act"].mean(), hl["inv"].mean()
+            loss = loss + self.ac_head_weight * (l_act + l_inv)
+            res.update(loss=loss, act_head=l_act.detach(), inv_head=l_inv.detach())
         return res
+
+    def _head_errors(self, out: dict, gmask: torch.Tensor | None) -> dict[str, torch.Tensor]:
+        """Squared errors (B, T-1, A) of the stage-2 heads for t = 1..T-1: action surprise A(h_t) vs a_t and inverse
+        dynamics I(h_{t-1}, e_t^-a) vs a_{t-1}; e^-a = observation embedding with the action group (and the sample's
+        hidden groups) hidden. out: _rollout(..., return_latents=True)."""
+        x, H = out["x"], out["h"]
+        a = x[:, :, self.ac_act_idx]
+        gm = self.ac_act_gmask.expand(x.shape[0], -1)
+        if gmask is not None:
+            gm = gm | gmask
+        xa = None
+        if self.abs_idx is not None:
+            raise NotImplementedError("ac_heads with abs_inputs")
+        e = self._encode(x * self.ac_keep, gm, xa)  # (B, T, hidden)
+        act = (self.act_head(H[:, 1:]) - a[:, 1:]) ** 2
+        inv = (self.inv_head(torch.cat([H[:, :-1], e[:, 1:]], dim=-1)) - a[:, :-1]) ** 2
+        return {"act": act, "inv": inv}
+
+    @torch.no_grad()
+    def head_scores(self, batch: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Window scores (B,) of the stage-2 heads after the burn-in: mean squared action surprise and inverse-dynamics
+        residual (filtering rollout, nothing hidden)."""
+        self.eval()
+        out = self._rollout(batch, use_posterior=True, return_latents=True)
+        hl = self._head_errors(out, None); b = max(self.score_burn_in - 1, 0)
+        return {k: v[:, b:].mean(dim=(1, 2)) for k, v in hl.items()}
 
     def training_step_stateful(
         self, batch: torch.Tensor, state, prev_obs, reset: torch.Tensor
