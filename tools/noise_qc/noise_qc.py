@@ -81,7 +81,14 @@ def check(job):
         res["alerts"].append("telemetry_missing"); return res
     for x in (g, p, i, b, s): x[:, 0] *= 1e-9
     t0_tel = min(x[0, 0] for x in (g, p, i, b, s))
-    lat0 = g[g[:, 1] >= 3][0, 2] * 1e-7 if (g[:, 1] >= 3).any() else -35.36
+    # leading GLOBAL_POSITION_INT rows before the first EKF position carry lat/lon 0 (recording starts before the
+    # fix after a fast reboot); dropped as in training/data/preprocessing.py, else the step 0 -> start point counts as
+    # an EKF jump of ~14000 km (mission_51240, Vault attack_dataset_design 40.10). Later zeros stay (data).
+    v = np.flatnonzero((p[:, 1] != 0) | (p[:, 2] != 0))
+    if not len(v):
+        res["alerts"].append("ekf_position_missing"); return res
+    p = p[v[0]:]
+    lat0 =g[g[:, 1] >= 3][0, 2] * 1e-7 if (g[:, 1] >= 3).any() else -35.36
     kx, ky = 111320.0, 111320.0 * math.cos(math.radians(lat0))
     gn, ge, ga = g[:, 2] * 1e-7 * kx, g[:, 3] * 1e-7 * ky, g[:, 4] * 1e-3
     bh = 44330.0 * (1 - (b[:, 1] / 1013.25) ** 0.1903)
