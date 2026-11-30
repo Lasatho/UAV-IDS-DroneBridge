@@ -141,6 +141,9 @@ class MTSJEPA(AnomalyDetectionModel):
         ac_heads: bool = False,
         ac_head_weight: float = 0.1,
         ac_head_seed: int = 0,
+        ac_h0: bool = False,
+        ac_h0_weight: float = 1.0,
+        ac_score_query: str = "h1",
     ):
         super().__init__(num_features, window_length)
         assert window_length % patch_length == 0, \
@@ -413,6 +416,44 @@ class MTSJEPA(AnomalyDetectionModel):
             self.register_buffer("ac_rn_med", torch.tensor(ac_recon_norm["med"], dtype=torch.float32), persistent=False)
             self.register_buffer("ac_rn_scale", torch.tensor(ac_recon_norm["scale"], dtype=torch.float32), persistent=False)
         self._init_ac_stage2(ac_var_head, ac_heads, ac_head_weight, ac_head_seed, embed_dim)
+        self._init_ac_h0(ac_h0, ac_h0_weight, ac_score_query, ac_head_seed, embed_dim)
+
+    def _init_ac_h0(self, h0, weight, score_query, seed, embed_dim):
+        """Same-patch query (horizon 0, opt-in; Vault Training/entwurf_mts_jepa_ac 16, approved Lasse 2026-11-30). The
+        causal model may see the other groups of the SAME patch, only not later patches: the query of patch m, group g
+        sees the context of patches <= m and the raw action tokens <= m (the action group itself: <= m - 1). The context
+        encoder mixes all groups within a patch, so the query is only leak-free for a group hidden in ALL patches of the
+        context (hide, as the group masking of training and the hidden-group scores): its loss counts only on the tokens
+        of the hidden group (weight ac_h0_weight). Separate predictor pass, so the existing horizons stay bitwise as
+        without it; its query parameter is initialised in a forked RNG (ac_head_seed + 1), so all other parameters are
+        paired with the run without it. ac_score_query "h0": the hidden-group scores (token_scores, set_scores, the
+        evaluation framework) use this query instead of horizon 1 (latent token score only)."""
+        self.ac_h0_on, self.ac_h0_weight, self.ac_score_query = bool(h0), float(weight), str(score_query)
+        if self.ac_score_query not in ("h1", "h0"):
+            raise ValueError("ac_score_query must be h1 or h0")
+        if self.ac_score_query == "h0" and not self.ac_h0_on:
+            raise ValueError("ac_score_query h0 needs ac_h0")
+        if not self.ac_h0_on:
+            return
+        if not getattr(self, "ac", False):
+            raise ValueError("ac_h0 needs ac")
+        if self.ac_score_query == "h0" and self.ac_score != "token":
+            raise ValueError("ac_score_query h0 is implemented for ac_score token (the reconstruction head is trained on horizon 1)")
+        N, G = self.num_patches, self.n_groups; L = N * G; radio = self._ac_radio
+        n_of = torch.arange(L) // G; g_of = torch.arange(L) % G; phys = ~radio[g_of]; rad_k = radio[g_of]
+        m = torch.ones(2 * L + N, 2 * L + N, dtype=torch.bool)
+        m[:L, :L] = self.ac_ctx_mask.cpu()                          # context rows: as in the encoder
+        m[L:L + N, L:L + N] = ~torch.eye(N, dtype=torch.bool)      # action rows: only themselves
+        ow = (phys.view(-1, 1) & rad_k.view(1, -1)) if self.ac_one_way_radio else torch.zeros(L, L, dtype=torch.bool)
+        m[L + N:, :L] = (n_of.view(1, -1) > n_of.view(-1, 1)) | ow  # query (m, g): context patches <= m
+        an = torch.arange(N); last_act = torch.where(g_of == self.ac_a, n_of - 1, n_of)
+        m[L + N:, L:L + N] = ~(an.view(1, -1) <= last_act.view(-1, 1)) if self.ac_use_action else True
+        m[L + N:, L + N:] = (n_of.view(-1, 1) != n_of.view(1, -1)) | ow  # queries of the same patch
+        assert not m.all(1).any(), "a token without any key"
+        self.register_buffer("ac_h0_mask", m, persistent=False)
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed) + 1)
+            self.ac_h0_query = nn.Parameter(torch.zeros(1, embed_dim)); nn.init.normal_(self.ac_h0_query, std=0.02)
 
     def _init_ac_stage2(self, var_head, heads, head_weight, seed, embed_dim):
         """MTS-JEPA-AC stage 2 (opt-in, defaults = stage 1; Vault Training/entwurf_mts_jepa_ac 3.5, 3.6, approved Lasse
@@ -526,7 +567,7 @@ class MTSJEPA(AnomalyDetectionModel):
         self.ac_gmp = float(group_mask_prob)
         if not 0.0 <= self.ac_gmp <= 1.0:
             raise ValueError("ac_group_mask_prob must be in [0, 1]")
-        radio = torch.tensor([g in radio_groups for g in names])
+        radio = torch.tensor([g in radio_groups for g in names]); self._ac_radio = radio.clone()
         L = N * G; n_of = torch.arange(L) // G; g_of = torch.arange(L) % G
         phys_q = ~radio[g_of]; rad_k = radio[g_of]
         ow = (phys_q.view(-1, 1) & rad_k.view(1, -1)) if self.ac_one_way_radio else torch.zeros(L, L, dtype=torch.bool)
@@ -562,9 +603,10 @@ class MTSJEPA(AnomalyDetectionModel):
             return self.ac_tgt_mask
         return self.target_attn_mask if self.target_attn == "group" else None
 
-    def _ac_forward(self, batch: torch.Tensor, hide: torch.Tensor | None = None):
+    def _ac_forward(self, batch: torch.Tensor, hide: torch.Tensor | None = None, h0: bool = False):
         """(predictions (B, H, N, G, D), context (B, N, G, D)); hide (B, N, G) True = token hidden from the context
-        (for the action group also its raw action token)."""
+        (for the action group also its raw action token). h0 (ac_h0): additionally the same-patch predictions
+        (B, N, G, D) as third element, from a separate predictor pass over [context | actions | horizon-0 queries]."""
         tok = self._group_tokens(batch, target=False)                              # (B, N, G, D)
         B, N, G, D = tok.shape; H = self.ac_h
         mtok = (self.mask_token.view(1, 1, 1, -1) + self.gpos_embed + self.group_pos).expand(B, -1, -1, -1)
@@ -575,14 +617,23 @@ class MTSJEPA(AnomalyDetectionModel):
              + self.ac_query.view(1, H, 1, 1, -1)).expand(B, -1, N, G, -1)
         seq = torch.cat([ctx, act, q.reshape(B, H * N * G, D)], dim=1)
         out = self.predictor(seq, mask=self.ac_pred_mask)
-        return out[:, N * G + N:].reshape(B, H, N, G, D), ctx.view(B, N, G, D)
+        if not h0:
+            return out[:, N * G + N:].reshape(B, H, N, G, D), ctx.view(B, N, G, D)
+        q0 = (self.mask_token.view(1, 1, 1, -1) + self.gpos_embed + self.group_pos
+              + self.ac_h0_query.view(1, 1, 1, -1)).expand(B, -1, -1, -1)
+        o0 = self.predictor(torch.cat([ctx, act, q0.reshape(B, N * G, D)], dim=1), mask=self.ac_h0_mask)
+        return out[:, N * G + N:].reshape(B, H, N, G, D), ctx.view(B, N, G, D), o0[:, N * G + N:].reshape(B, N, G, D)
 
-    def _ac_errors(self, batch: torch.Tensor, hide: torch.Tensor | None = None):
-        """(err (B, H, N, G) normalized token error per horizon, preds, ctx)."""
-        preds, ctx = self._ac_forward(batch, hide)
-        t = F.normalize(self.target_tokens(batch), dim=-1).unsqueeze(1)
+    def _ac_errors(self, batch: torch.Tensor, hide: torch.Tensor | None = None, h0: bool = False):
+        """(err (B, H, N, G) normalized token error per horizon, preds, ctx); h0: plus err0 (B, N, G) of the
+        same-patch query (valid only for groups hidden in all patches)."""
+        fw = self._ac_forward(batch, hide, h0)
+        preds, ctx = fw[0], fw[1]
+        tt = F.normalize(self.target_tokens(batch), dim=-1); t = tt.unsqueeze(1)
         err = ((F.normalize(preds, dim=-1) - t) ** 2).mean(dim=-1)
-        return err, preds, ctx
+        if not h0:
+            return err, preds, ctx
+        return err, preds, ctx, ((F.normalize(fw[2], dim=-1) - tt) ** 2).mean(dim=-1)
 
     def _ac_training_step(self, batch: torch.Tensor) -> dict[str, torch.Tensor]:
         B, N, G = batch.shape[0], self.num_patches, self.n_groups
@@ -592,12 +643,18 @@ class MTSJEPA(AnomalyDetectionModel):
             g = torch.randint(0, G, (B,), device=batch.device)
             hide = (torch.arange(G, device=batch.device).view(1, 1, G) == g.view(B, 1, 1)) & on.view(B, 1, 1)
             hide = hide.expand(B, N, G)
-        err, preds, _ = self._ac_errors(batch, hide)
+        use_h0 = getattr(self, "ac_h0_on", False) and hide is not None
+        if use_h0:
+            err, preds, _, err0 = self._ac_errors(batch, hide, h0=True)
+        else:
+            err, preds, _ = self._ac_errors(batch, hide)
         v = self.ac_valid.unsqueeze(0).expand(B, -1, -1, -1)
         loss = err[v].mean()
         out = {"loss": loss, "jepa": loss.detach()}
         for k in range(self.ac_h):
             out[f"jepa_h{k + 1}"] = err[:, k][v[:, k]].mean().detach()
+        if use_h0 and bool(hide.any()):  # same-patch query: only the group hidden in all patches (leak-free)
+            l0 = err0[hide].mean(); out["loss"] = out["loss"] + self.ac_h0_weight * l0; out["jepa_h0"] = l0.detach()
         if self.recon_weight > 0 and self.training:
             se = (self.recon_from_pred(preds[:, 0]) - self.model_input(batch)).pow(2)[:, self.patch_length:]
             rec = se.mean(); out["loss"] = out["loss"] + self.recon_weight * rec; out["recon"] = rec.detach()
@@ -958,8 +1015,14 @@ class MTSJEPA(AnomalyDetectionModel):
 
     def _predict_ctx(self, batch: torch.Tensor, mask: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """(predictor output, context-encoder output), both (B, N, G, D); mask (B, N, G) True = hidden.
-        ac: the horizon-1 predictions (patch 0 has no context, only its action token)."""
+        ac: the horizon-1 predictions (patch 0 has no context, only its action token); with ac_score_query "h0" the
+        same-patch predictions, which need every hidden group hidden in all patches (else the query would leak)."""
         if getattr(self, "ac", False):
+            if getattr(self, "ac_score_query", "h1") == "h0":
+                if not bool((mask == mask[:, :1]).all()):
+                    raise ValueError("ac_score_query h0 needs groups hidden in all patches")
+                _, ctx, p0 = self._ac_forward(batch, mask, h0=True)
+                return p0, ctx
             preds, ctx = self._ac_forward(batch, mask)
             return preds[:, 0], ctx
         B, N, G = mask.shape
