@@ -141,6 +141,7 @@ class MTSJEPA(AnomalyDetectionModel):
         ac_heads: bool = False,
         ac_head_weight: float = 0.1,
         ac_head_seed: int = 0,
+        ac_inv_sg: bool = False,
         ac_h0: bool = False,
         ac_h0_weight: float = 1.0,
         ac_score_query: str = "h1",
@@ -415,7 +416,7 @@ class MTSJEPA(AnomalyDetectionModel):
                 raise ValueError("ac_recon_norm scale must be > 0")
             self.register_buffer("ac_rn_med", torch.tensor(ac_recon_norm["med"], dtype=torch.float32), persistent=False)
             self.register_buffer("ac_rn_scale", torch.tensor(ac_recon_norm["scale"], dtype=torch.float32), persistent=False)
-        self._init_ac_stage2(ac_var_head, ac_heads, ac_head_weight, ac_head_seed, embed_dim)
+        self._init_ac_stage2(ac_var_head, ac_heads, ac_head_weight, ac_head_seed, ac_inv_sg, embed_dim)
         self._init_ac_h0(ac_h0, ac_h0_weight, ac_score_query, ac_head_seed, embed_dim)
 
     def _init_ac_h0(self, h0, weight, score_query, seed, embed_dim):
@@ -455,7 +456,7 @@ class MTSJEPA(AnomalyDetectionModel):
             torch.manual_seed(int(seed) + 1)
             self.ac_h0_query = nn.Parameter(torch.zeros(1, embed_dim)); nn.init.normal_(self.ac_h0_query, std=0.02)
 
-    def _init_ac_stage2(self, var_head, heads, head_weight, seed, embed_dim):
+    def _init_ac_stage2(self, var_head, heads, head_weight, seed, inv_sg, embed_dim):
         """MTS-JEPA-AC stage 2 (opt-in, defaults = stage 1; Vault Training/entwurf_mts_jepa_ac 3.5, 3.6, approved Lasse
         2026-11-28 E4 and 2026-11-29 "Stufe 2 für beide"). All new heads are initialised in a forked RNG with their own
         seed (ac_head_seed), so the global RNG and the stage-1 parameters stay as without them (paired comparison).
@@ -468,8 +469,12 @@ class MTSJEPA(AnomalyDetectionModel):
           inverse dynamics: a head predicts the action values of patch m (model input space) from the tokens of the
             physical non-action groups at patches m - 1 and m of the ONLINE encoder with the target attention (causal,
             each group only within itself, so no command leaks in through the servo tokens), MSE; it trains the online
-            encoder as an auxiliary task (as PLDM). head_scores()["inv"] = its squared residual."""
+            encoder as an auxiliary task (as PLDM). head_scores()["inv"] = its squared residual.
+        ac_inv_sg: stop-gradient on the encoder output fed to the inverse-dynamics head (Vault 21.6, S-sg ablation,
+          approved Lasse 2026-12-01). The encoder receives no gradient from the auxiliary loss; only ac_inv_head
+          trains. Tests whether gradient interference from the inverse-dynamics objective causes the b_pos degradation."""
         self.ac_var_on, self.ac_heads_on, self.ac_head_weight = bool(var_head), bool(heads), float(head_weight)
+        self.ac_inv_sg = bool(inv_sg)
         if not (self.ac_var_on or self.ac_heads_on):
             return
         if not getattr(self, "ac", False):
@@ -497,6 +502,8 @@ class MTSJEPA(AnomalyDetectionModel):
         B, N, G = batch.shape[0], self.num_patches, self.n_groups
         tok = self._group_tokens(batch, target=False).reshape(B, N * G, -1)
         on = self.context_encoder(tok, mask=self._tgt_attn()).view(B, N, G, -1)[:, :, self.ac_inv_groups]
+        if getattr(self, "ac_inv_sg", False):
+            on = on.detach()
         inp = torch.cat([on[:, :-1].flatten(2), on[:, 1:].flatten(2)], dim=-1)            # (B, N-1, 2*Gi*D)
         a = self.model_input(batch)[:, :, getattr(self, f"gidx_{self.ac_a}")]            # (B, T, A)
         a = a.reshape(B, N, self.patch_length * a.shape[-1])[:, 1:]
