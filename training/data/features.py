@@ -28,6 +28,13 @@ MESSAGE_FEATURES: dict[str, list[str]] = {
         "servo1_raw", "servo2_raw", "servo3_raw", "servo4_raw",
         "servo5_raw", "servo6_raw", "servo7_raw", "servo8_raw",
     ],
+    # Extracted from pcap_onboard by data/pcap_commands_to_csv.py.
+    # Only NAV_CONTROLLER_OUTPUT contributes measurably to prediction quality
+    # (+0.10 R² on IMU/attitude at patch level, Vault entwurf_mts_jepa_ac 17.8).
+    "NAV_CONTROLLER_OUTPUT": [
+        "nav_roll", "nav_pitch", "alt_error", "aspd_error", "xtrack_error",
+        "nav_bearing", "target_bearing", "wp_dist",
+    ],
     # DroneBridge radio frames from the pcap capture, one row per frame
     # with the raw header fields (data/pcap_to_csv.py), split by direction
     # into two streams that are each treated exactly like a telemetry
@@ -60,6 +67,9 @@ MESSAGE_FEATURES: dict[str, list[str]] = {
 NETWORK_FILE = "network"
 RADIO_TYPES = {"radio_up", "radio_down"}  # opt-in, not part of the default (None) set
 NETWORK_TYPES = {"network_up", "network_down"} | RADIO_TYPES
+# Types extracted from pcap captures (pcap_commands_to_csv.py), opt-in by default.
+# Not present in every mission until the extraction has run on the dataset.
+PCAP_TYPES = {"NAV_CONTROLLER_OUTPUT"}
 UPLINK_TYPES = {"network_up", "radio_up"}
 UPLINK_DIRECTION = 1
 
@@ -77,6 +87,7 @@ TIMESTAMP_FIELDS: dict[str, list[str]] = {
     "RAW_IMU": ["time_usec"],
     "SCALED_PRESSURE": ["time_boot_ms"],
     "SERVO_OUTPUT_RAW": ["time_usec"],
+    "NAV_CONTROLLER_OUTPUT": [],  # host clock only (pcap_commands_to_csv.py output)
     "network_up": [],  # host clock only
     "network_down": [],
     "radio_up": [],

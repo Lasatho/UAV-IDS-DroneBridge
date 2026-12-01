@@ -130,6 +130,7 @@ class MTSJEPA(AnomalyDetectionModel):
         group_mask_set_mode: str = "replace",
         ac: bool = False,
         ac_action_group: str = "SERVO_OUTPUT_RAW",
+        ac_extra_action_groups: list[str] = [],
         ac_radio_groups: list[str] | None = None,
         ac_horizon: int = 2,
         ac_group_mask_prob: float = 0.3,
@@ -402,7 +403,7 @@ class MTSJEPA(AnomalyDetectionModel):
                 self.register_buffer(f"fw_{gi}", w)
             self.fourier_head = nn.ModuleList(nn.Sequential(nn.Linear(embed_dim, 64), nn.GELU(), nn.Linear(64, 2 * d))
                                               for _ in self.groups)
-        self._init_ac(ac, ac_action_group, ac_radio_groups, ac_horizon, ac_group_mask_prob, embed_dim,
+        self._init_ac(ac, ac_action_group, ac_extra_action_groups, ac_radio_groups, ac_horizon, ac_group_mask_prob, embed_dim,
                       ac_use_action, ac_one_way_radio)
         self.ac_score = str(ac_score)
         if self.ac_score not in ("token", "recon", "recon_norm"):
@@ -442,14 +443,19 @@ class MTSJEPA(AnomalyDetectionModel):
             raise ValueError("ac_score_query h0 is implemented for ac_score token (the reconstruction head is trained on horizon 1)")
         N, G = self.num_patches, self.n_groups; L = N * G; radio = self._ac_radio
         n_of = torch.arange(L) // G; g_of = torch.arange(L) % G; phys = ~radio[g_of]; rad_k = radio[g_of]
-        m = torch.ones(2 * L + N, 2 * L + N, dtype=torch.bool)
+        all_as = [self.ac_a] + self.ac_extra_as; A = len(all_as)
+        m = torch.ones(2 * L + A * N, 2 * L + A * N, dtype=torch.bool)
         m[:L, :L] = self.ac_ctx_mask.cpu()                          # context rows: as in the encoder
-        m[L:L + N, L:L + N] = ~torch.eye(N, dtype=torch.bool)      # action rows: only themselves
+        for a in range(A):                                           # action group rows: each sees only itself
+            m[L + a * N: L + (a + 1) * N, :] = True
+            m[L + a * N: L + (a + 1) * N, L + a * N: L + (a + 1) * N] = ~torch.eye(N, dtype=torch.bool)
         ow = (phys.view(-1, 1) & rad_k.view(1, -1)) if self.ac_one_way_radio else torch.zeros(L, L, dtype=torch.bool)
-        m[L + N:, :L] = (n_of.view(1, -1) > n_of.view(-1, 1)) | ow  # query (m, g): context patches <= m
-        an = torch.arange(N); last_act = torch.where(g_of == self.ac_a, n_of - 1, n_of)
-        m[L + N:, L:L + N] = ~(an.view(1, -1) <= last_act.view(-1, 1)) if self.ac_use_action else True
-        m[L + N:, L + N:] = (n_of.view(-1, 1) != n_of.view(1, -1)) | ow  # queries of the same patch
+        m[L + A * N:, :L] = (n_of.view(1, -1) > n_of.view(-1, 1)) | ow  # query (m, g): context patches <= m
+        an = torch.arange(N)
+        for a_seq, a_grp in enumerate(all_as):
+            last_act = torch.where(g_of == a_grp, n_of - 1, n_of)
+            m[L + A * N:, L + a_seq * N: L + (a_seq + 1) * N] = ~(an.view(1, -1) <= last_act.view(-1, 1)) if self.ac_use_action else True
+        m[L + A * N:, L + A * N:] = (n_of.view(-1, 1) != n_of.view(1, -1)) | ow  # queries of the same patch
         assert not m.all(1).any(), "a token without any key"
         self.register_buffer("ac_h0_mask", m, persistent=False)
         with torch.random.fork_rng(devices=[]):
@@ -481,7 +487,8 @@ class MTSJEPA(AnomalyDetectionModel):
             raise ValueError("ac_var_head / ac_heads need ac")
         names = list(self.group_names); G = self.n_groups
         radio = [g in ("radio_up", "radio_down") for g in names]
-        self.ac_inv_groups = [g for g in range(G) if g != self.ac_a and not radio[g]]
+        all_act = {self.ac_a} | set(getattr(self, "ac_extra_as", []))
+        self.ac_inv_groups = [g for g in range(G) if g not in all_act and not radio[g]]
         n_act = len(getattr(self, f"gidx_{self.ac_a}")) * self.patch_length
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(int(seed))
@@ -536,24 +543,28 @@ class MTSJEPA(AnomalyDetectionModel):
     # MTS-JEPA-AC (stage 1, Vault Training/entwurf_mts_jepa_ac, approved Lasse 2026-11-26)
     # ------------------------------------------------------------------
 
-    def _init_ac(self, ac, action_group, radio_groups, horizon, group_mask_prob, embed_dim, use_action=True,
-                 one_way_radio=True):
+    def _init_ac(self, ac, action_group, extra_action_groups, radio_groups, horizon, group_mask_prob, embed_dim,
+                 use_action=True, one_way_radio=True):
         """ac (opt-in): action-conditioned, causal variant. Token order (patch n, group g) -> n * G + g.
         Context and target encoder: block-causal in time (a token sees patches <= its own), one-way radio (physical
         tokens never attend radio tokens; radio tokens may attend physical ones); the target encoder additionally only
-        within its group (target_attn group). Predictor: one pass over [context tokens (N*G) | raw action tokens (N) |
-        queries (H*N*G)]; the query of horizon k, patch m, group g predicts the target token (m, g) from the context of
-        patches <= m - k and the raw action tokens of patches m - k + 1 .. m (the action group itself: .. m - 1, i.e. a
-        forward prediction of the command), and sees the other queries of the same k and m (same radio rule). Direct
-        multi-step prediction from the cut-off m - k (all horizons in parallel, no recursive feedback), so a lasting
-        offset is measured against a prediction anchored before it. Training: all groups are targets; with probability
-        ac_group_mask_prob a window hides one random group in all patches of the context (sensor redundancy, as the
-        group mask of the masked JEPA; also used by the evaluation tools). Loss = normalized token error over the valid
-        tokens (m >= k) of all horizons; recon_weight puts the reconstruction head (decoder anchor) on the horizon-1
-        predictions; vc/inv terms as before with the causal target attention. The masked-JEPA interface
-        (token_errors, predict_tokens, target_tokens, recon_values, set_scores) works with the horizon-1 predictions:
-        mask = tokens hidden from the context."""
+        within its group (target_attn group). Predictor: one pass over [context tokens (N*G) | raw action tokens (A*N) |
+        queries (H*N*G)]; A = number of action groups (1 + len(ac_extra_action_groups)). The query of horizon k, patch m,
+        group g predicts the target token (m, g) from the context of patches <= m - k and the raw action tokens of each
+        action group a at patches m - k + 1 .. m (the action group itself: .. m - 1, i.e. a forward prediction of the
+        command), and sees the other queries of the same k and m (same radio rule). Direct multi-step prediction from
+        the cut-off m - k (all horizons in parallel, no recursive feedback), so a lasting offset is measured against a
+        prediction anchored before it. Training: all groups are targets; with probability ac_group_mask_prob a window
+        hides one random group in all patches of the context (sensor redundancy, as the group mask of the masked JEPA;
+        also used by the evaluation tools). Loss = normalized token error over the valid tokens (m >= k) of all horizons;
+        recon_weight puts the reconstruction head (decoder anchor) on the horizon-1 predictions; vc/inv terms as before
+        with the causal target attention. The masked-JEPA interface (token_errors, predict_tokens, target_tokens,
+        recon_values, set_scores) works with the horizon-1 predictions: mask = tokens hidden from the context.
+        ac_extra_action_groups: additional action groups beyond the primary (opt-in; Vault entwurf_mts_jepa_ac 20,
+        K-a/K-b; only NAV_CONTROLLER_OUTPUT is empirically supported, 17.8). Extra groups are input-only like the
+        primary action group: not in the prediction score, not predicted. Backward-compatible: empty list = A=1."""
         self.ac = bool(ac); self.ac_use_action = bool(use_action); self.ac_one_way_radio = bool(one_way_radio)
+        self.ac_extra_as = []
         if not self.ac:
             return
         if not self.group_tokens or not self.group_names:
@@ -566,8 +577,13 @@ class MTSJEPA(AnomalyDetectionModel):
         names = list(self.group_names); N, G = self.num_patches, self.n_groups
         if action_group not in names:
             raise ValueError(f"ac_action_group {action_group!r} not in {names}")
+        extra_action_groups = list(extra_action_groups) if extra_action_groups else []
+        for g in extra_action_groups:
+            if g not in names:
+                raise ValueError(f"ac_extra_action_group {g!r} not in {names}")
         radio_groups = ["radio_up", "radio_down"] if radio_groups is None else list(radio_groups)
         self.ac_a = names.index(action_group)
+        self.ac_extra_as = [names.index(g) for g in extra_action_groups]
         self.ac_h = int(horizon)
         if not 1 <= self.ac_h < N:
             raise ValueError("ac_horizon must be in 1..num_patches-1")
@@ -581,28 +597,39 @@ class MTSJEPA(AnomalyDetectionModel):
         ctx = (n_of.view(1, -1) > n_of.view(-1, 1)) | ow                                         # True = blocked
         self.register_buffer("ac_ctx_mask", ctx, persistent=False)
         self.register_buffer("ac_tgt_mask", ctx | (g_of.view(-1, 1) != g_of.view(1, -1)), persistent=False)
-        H = self.ac_h; Q = H * N * G; T_ = L + N + Q
+        all_as = [self.ac_a] + self.ac_extra_as; A = len(all_as)
+        H = self.ac_h; Q = H * N * G; T_ = L + A * N + Q
         m = torch.ones(T_, T_, dtype=torch.bool)
         m[:L, :L] = ctx                                            # context rows: as in the encoder
-        m[L:L + N, L:L + N] = ~torch.eye(N, dtype=torch.bool)      # action rows: only themselves
+        for a in range(A):                                         # action group rows: each sees only itself
+            m[L + a * N: L + (a + 1) * N, :] = True
+            m[L + a * N: L + (a + 1) * N, L + a * N: L + (a + 1) * N] = ~torch.eye(N, dtype=torch.bool)
         qk = torch.arange(Q) // (N * G); qn = (torch.arange(Q) // G) % N; qg = torch.arange(Q) % G
         qphys = ~radio[qg]
         cut = qn - (qk + 1)                                        # last context patch of the query
-        m[L + N:, :L] = (n_of.view(1, -1) > cut.view(-1, 1)) | ((qphys.view(-1, 1) & rad_k.view(1, -1))
-                                                                if self.ac_one_way_radio else False)
+        m[L + A * N:, :L] = (n_of.view(1, -1) > cut.view(-1, 1)) | ((qphys.view(-1, 1) & rad_k.view(1, -1))
+                                                                      if self.ac_one_way_radio else False)
         an = torch.arange(N)
-        last_act = torch.where(qg == self.ac_a, qn - 1, qn)        # the command itself is not given to its own query
-        m[L + N:, L:L + N] = ~((an.view(1, -1) > cut.view(-1, 1)) & (an.view(1, -1) <= last_act.view(-1, 1)))
-        if not self.ac_use_action:
-            m[L + N:, L:L + N] = True                              # ablation: queries see no action tokens
+        for a_seq, a_grp in enumerate(all_as):                     # one block of N action columns per group
+            last_act = torch.where(qg == a_grp, qn - 1, qn)       # forward prediction for own group
+            if self.ac_use_action:
+                m[L + A * N:, L + a_seq * N: L + (a_seq + 1) * N] = ~(
+                    (an.view(1, -1) > cut.view(-1, 1)) & (an.view(1, -1) <= last_act.view(-1, 1)))
+            else:
+                m[L + A * N:, L + a_seq * N: L + (a_seq + 1) * N] = True  # ablation: no actions
         same = (qk.view(-1, 1) == qk.view(1, -1)) & (qn.view(-1, 1) == qn.view(1, -1))
-        m[L + N:, L + N:] = ~same | ((qphys.view(-1, 1) & radio[qg].view(1, -1)) if self.ac_one_way_radio else False)
+        m[L + A * N:, L + A * N:] = ~same | ((qphys.view(-1, 1) & radio[qg].view(1, -1)) if self.ac_one_way_radio else False)
         assert not m.all(1).any(), "a token without any key"
         self.register_buffer("ac_pred_mask", m, persistent=False)
         valid = torch.arange(N).view(1, N, 1) >= torch.arange(1, H + 1).view(H, 1, 1)  # (H, N, 1): m >= k
         self.register_buffer("ac_valid", valid.expand(H, N, G).clone(), persistent=False)
         self.ac_query = nn.Parameter(torch.zeros(H, embed_dim)); nn.init.normal_(self.ac_query, std=0.02)
         self.ac_act_pos = nn.Parameter(torch.zeros(1, 1, embed_dim)); nn.init.normal_(self.ac_act_pos, std=0.02)
+        if self.ac_extra_as:
+            self.ac_extra_act_pos = nn.ParameterList(
+                [nn.Parameter(torch.zeros(1, 1, embed_dim)) for _ in self.ac_extra_as])
+            for p in self.ac_extra_act_pos:
+                nn.init.normal_(p, std=0.02)
 
     def _tgt_attn(self):
         """Attention mask of the target encoder and of its online counterpart (vc/inv terms)."""
@@ -619,17 +646,24 @@ class MTSJEPA(AnomalyDetectionModel):
         mtok = (self.mask_token.view(1, 1, 1, -1) + self.gpos_embed + self.group_pos).expand(B, -1, -1, -1)
         tin = tok if hide is None else torch.where(hide.unsqueeze(-1), mtok, tok)
         ctx = self.context_encoder(tin.reshape(B, N * G, D), mask=self.ac_ctx_mask)
-        act = tin[:, :, self.ac_a] + self.ac_act_pos                               # (B, N, D)
+        act = tin[:, :, self.ac_a] + self.ac_act_pos                               # (B, N, D) primary action
+        if self.ac_extra_as:
+            extras = torch.cat([tin[:, :, ea] + self.ac_extra_act_pos[i]
+                                for i, ea in enumerate(self.ac_extra_as)], dim=1)  # (B, (A-1)*N, D)
+            act_seq = torch.cat([act, extras], dim=1)                              # (B, A*N, D)
+        else:
+            act_seq = act                                                           # (B, N, D) = backward-compatible
+        A_N = act_seq.shape[1]
         q = (self.mask_token.view(1, 1, 1, 1, -1) + self.gpos_embed.unsqueeze(1) + self.group_pos.unsqueeze(1)
              + self.ac_query.view(1, H, 1, 1, -1)).expand(B, -1, N, G, -1)
-        seq = torch.cat([ctx, act, q.reshape(B, H * N * G, D)], dim=1)
+        seq = torch.cat([ctx, act_seq, q.reshape(B, H * N * G, D)], dim=1)
         out = self.predictor(seq, mask=self.ac_pred_mask)
         if not h0:
-            return out[:, N * G + N:].reshape(B, H, N, G, D), ctx.view(B, N, G, D)
+            return out[:, N * G + A_N:].reshape(B, H, N, G, D), ctx.view(B, N, G, D)
         q0 = (self.mask_token.view(1, 1, 1, -1) + self.gpos_embed + self.group_pos
               + self.ac_h0_query.view(1, 1, 1, -1)).expand(B, -1, -1, -1)
-        o0 = self.predictor(torch.cat([ctx, act, q0.reshape(B, N * G, D)], dim=1), mask=self.ac_h0_mask)
-        return out[:, N * G + N:].reshape(B, H, N, G, D), ctx.view(B, N, G, D), o0[:, N * G + N:].reshape(B, N, G, D)
+        o0 = self.predictor(torch.cat([ctx, act_seq, q0.reshape(B, N * G, D)], dim=1), mask=self.ac_h0_mask)
+        return out[:, N * G + A_N:].reshape(B, H, N, G, D), ctx.view(B, N, G, D), o0[:, N * G + A_N:].reshape(B, N, G, D)
 
     def _ac_errors(self, batch: torch.Tensor, hide: torch.Tensor | None = None, h0: bool = False):
         """(err (B, H, N, G) normalized token error per horizon, preds, ctx); h0: plus err0 (B, N, G) of the

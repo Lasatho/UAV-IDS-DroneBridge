@@ -66,6 +66,7 @@ from .features import (
     MESSAGE_FEATURES,
     NETWORK_FILE,
     NETWORK_TYPES,
+    PCAP_TYPES,
     RADIO_TYPES,
     UPLINK_TYPES,
     UPLINK_DIRECTION,
@@ -109,6 +110,8 @@ def discover_missions(
     `{mission_id}_network.csv`.
     """
     telemetry_dir = Path(telemetry_dir)
+    if enabled_messages is None:
+        enabled_messages = {k: k not in RADIO_TYPES and k not in PCAP_TYPES for k in MESSAGE_FEATURES}
     candidates: dict[str, set[str]] = {}
 
     for f in telemetry_dir.glob("mission_*_*.csv"):
@@ -122,7 +125,7 @@ def discover_missions(
         if msg_type in MESSAGE_FEATURES and msg_type not in NETWORK_TYPES:
             candidates.setdefault(mission_id, set()).add(msg_type)
 
-    required = set(MESSAGE_FEATURES.keys()) - NETWORK_TYPES
+    required = {t for t in MESSAGE_FEATURES if t not in NETWORK_TYPES and enabled_messages.get(t, False)}
     complete = sorted(m for m, types in candidates.items() if types >= required)
     enabled_net = [t for t in NETWORK_TYPES
                    if enabled_messages and enabled_messages.get(t, False)]
@@ -229,7 +232,7 @@ def load_mission(
     if heading_repr not in HEADING_REPRS:
         raise ValueError(f"heading_repr must be one of {HEADING_REPRS}, got {heading_repr!r}")
     if enabled_messages is None:
-        enabled_messages = {k: k not in RADIO_TYPES for k in MESSAGE_FEATURES}
+        enabled_messages = {k: k not in RADIO_TYPES and k not in PCAP_TYPES for k in MESSAGE_FEATURES}
 
     period_ns = int(1e9 / resample_freq_hz)
 
