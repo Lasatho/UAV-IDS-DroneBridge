@@ -732,14 +732,20 @@ class RSSM(AnomalyDetectionModel):
         excl = getattr(self, "ac_prior_extra_recon_excl", None)
         return None if excl is None else 1.0 - excl
 
+    def _target_mean(self, el: torch.Tensor) -> torch.Tensor:
+        """Mean of a per-element loss (..., F) over the prediction-target channels only: with ac_prior_extra the
+        masked elements are left out of the denominator, so each term has the scale of the same model without the
+        extra groups (otherwise recon / NLL / overshooting shrink by n_targets / F against KL and the heads)."""
+        keep = self._target_keep()
+        if keep is None:
+            return el.mean()
+        return (el * keep).sum(-1).mean() / keep.sum()
+
     def _recon_loss(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+        if self._target_keep() is None:
+            return F.mse_loss(pred, x) if self.loss_w is None else ((pred - x) ** 2 * self.loss_w).mean()
         se = (pred - x) ** 2
-        if self.loss_w is not None:
-            se = se * self.loss_w
-        excl = getattr(self, "ac_prior_extra_recon_excl", None)
-        if excl is not None:
-            se = se * (1.0 - excl)
-        return se.mean()
+        return self._target_mean(se * self.loss_w if self.loss_w is not None else se)
 
     def _recon_loss_balanced(self, pred, x, gmask, gstart, total):
         """recon_mode_balance: per-mode normalized recon loss (see __init__); total = the usual _recon_loss."""
@@ -766,8 +772,7 @@ class RSSM(AnomalyDetectionModel):
         if getattr(self, "hetero_decoder", False):  # stage 2: Gaussian NLL of the posterior prediction (mean and variance)
             lv = out["logvar_post"]
             el = 0.5 * (lv + (out["recon_post"] - out["x"]) ** 2 * torch.exp(-lv))
-            keep = self._target_keep()
-            recon_loss = (el * keep).mean() if keep is not None else el.mean()
+            recon_loss = self._target_mean(el)
         else:
             recon_loss = self._recon_loss(out["recon_post"], out["x"])
         if self.recon_mode_balance and gmask is not None and bool(gmask.any()):
@@ -790,11 +795,7 @@ class RSSM(AnomalyDetectionModel):
             "kl_rep": kl_rep.detach(),
         }
         if self.var_head is not None:  # NLL of the variance head, mean and features detached (no effect on the model)
-            nll = self.nll_terms(out, detach_mean=True)
-            keep = self._target_keep()
-            if keep is not None:
-                nll = nll * keep
-            nll = nll[:, self.score_burn_in:].mean()
+            nll = self._target_mean(self.nll_terms(out, detach_mean=True)[:, self.score_burn_in:])
             loss = loss + self.var_weight * nll; res["loss"] = loss; res["var_nll"] = nll.detach()
         if os_on:  # overshooting (levers b1/b2)
             T = out["x"].shape[1]; D = self.overshoot_horizon
@@ -809,16 +810,17 @@ class RSSM(AnomalyDetectionModel):
                     r = os_["pred"] - tgt
                     if self.loss_w is not None:
                         r = r * self.loss_w.sqrt()
-                    keep = self._target_keep()
-                    if keep is not None:
-                        r = r * keep
-                    os_obs = F.huber_loss(r, torch.zeros_like(r), delta=self.overshoot_huber_delta)
+                    if self._target_keep() is None:
+                        os_obs = F.huber_loss(r, torch.zeros_like(r), delta=self.overshoot_huber_delta)
+                    else:
+                        os_obs = self._target_mean(F.huber_loss(r, torch.zeros_like(r), reduction="none",
+                                                                delta=self.overshoot_huber_delta))
                 else:
                     err = (os_["pred"] - tgt) ** 2
-                    keep = self._target_keep()
-                    if keep is not None:
-                        err = err * keep
-                    os_obs = (err * self.loss_w).mean() if self.loss_w is not None else err.mean()
+                    if self._target_keep() is None:
+                        os_obs = (err * self.loss_w).mean() if self.loss_w is not None else err.mean()
+                    else:
+                        os_obs = self._target_mean(err * self.loss_w if self.loss_w is not None else err)
                 loss = loss + self.overshoot_obs_weight * os_obs; res["os_obs"] = os_obs.detach()
             res["loss"] = loss
         if heads_on:  # stage 2: action surprise and inverse dynamics heads

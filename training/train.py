@@ -364,15 +364,20 @@ def _window_level_options(cfg, name, loaders, norm, stateful) -> None:
         logger.info("var_floor (noise floor): sd min %.3g, median %.3g, max %.3g (%s), %d channels at 1e-3", np.sqrt(fl.min()),
                     np.sqrt(np.median(fl)), np.sqrt(fl.max()), cols[int(np.argmax(fl))], int((fl <= 1e-6).sum()))
     if lw:
-        ok = sd > 1e-6
+        # channels of model.rssm.ac_prior_extra are no prediction target (masked in every loss): left out of the
+        # floor median and the normalization, so the weights of the target channels equal those of the model
+        # without the extra groups; their own weight is irrelevant (set to 1)
+        extra = set(mcfg.get("ac_prior_extra") or [])
+        tgt = np.array([c.split("__")[0] not in extra for c in cols])
+        ok = (sd > 1e-6) & tgt
         w = np.ones_like(sd)
         w[ok] = 1.0 / sd[ok] ** (2 if mcfg["loss_weight"] == "step" else 1)
         fl = float(mcfg.get("loss_weight_floor", 0.0) or 0.0)
         if fl > 0:  # model.rssm.loss_weight_floor: lower bound as a fraction of the median weight (see models/rssm)
             lo = fl * np.median(w[ok]); nf = int((w[ok] < lo).sum()); w[ok] = np.maximum(w[ok], lo)
             logger.info("loss_weight_floor %.3g x median: %d channels raised", fl, nf)
-        w[~ok] = np.median(w[ok])  # constant channels: typical weight
-        w = w / w.mean()
+        w[~ok & tgt] = np.median(w[ok])  # constant channels: typical weight
+        w[tgt] = w[tgt] / w[tgt].mean(); w[~tgt] = 1.0
         mcfg["loss_weights"] = [float(v) for v in w]
         logger.info("loss_weight %s: min %.3g, median %.3g, max %.3g (%s)", mcfg["loss_weight"], w.min(), np.median(w),
                     w.max(), cols[int(np.argmax(w))])
