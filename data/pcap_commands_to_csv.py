@@ -16,8 +16,11 @@ offset (epoch - monotonic) is taken from the network CSV of the same pcap
 RAW_IMU CSV is the grid reference; each grid tick holds the most recent
 NAV_CONTROLLER_OUTPUT message at or before it (last-value hold).
 
-Validity check (no full CRC, following command_data.py): float fields with
-|value| >= 1e6 or non-finite values indicate garbled frames and are dropped.
+Validity check: NAV_CONTROLLER_OUTPUT packets must pass the MAVLink X.25
+checksum (CRC_EXTRA 183, computed from the message definition and confirmed on
+captured packets); garbled packets with plausible-looking values otherwise
+reach the data (e.g. wp_dist 65290, target_bearing -17360). Float fields with
+|value| >= 1e6 or non-finite values are dropped as well.
 
 Output columns (unprefixed; preprocessing.py adds the message-type prefix
 as for the other telemetry CSVs):
@@ -50,7 +53,7 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# MAVLink framing (no CRC check; garbled frames filtered by value range)
+# MAVLink framing (X.25 checksum checked for the extracted message types)
 # ---------------------------------------------------------------------------
 
 MAVLINK_V2_MAGIC = 0xFD
@@ -61,10 +64,28 @@ NAV_FMT = "<fffffhhH"  # nav_roll, nav_pitch, alt_error, aspd_error, xtrack_erro
 NAV_FIELDS = ["nav_roll", "nav_pitch", "alt_error", "aspd_error", "xtrack_error",
               "nav_bearing", "target_bearing", "wp_dist"]
 FLOAT_LIMIT = 1e6  # frames with any |float| >= this are dropped (garbled payload)
+CRC_EXTRA = {MSGID_NAV: 183}  # MAVLink CRC_EXTRA of the checked message types
+
+
+def _x25(data: bytes, crc: int = 0xFFFF) -> int:
+    for b in data:
+        t = b ^ (crc & 0xFF)
+        t = (t ^ (t << 4)) & 0xFF
+        crc = ((crc >> 8) ^ (t << 8) ^ (t << 3) ^ (t >> 4)) & 0xFFFF
+    return crc
+
+
+def _crc_ok(buf: bytes, start: int, end: int, msgid: int) -> bool:
+    """Checksum of the packet bytes buf[start:end] (after the magic byte, up to the end of the payload); True for
+    message types without a known CRC_EXTRA (not checked)."""
+    if msgid not in CRC_EXTRA:
+        return True
+    crc = _x25(bytes([CRC_EXTRA[msgid]]), _x25(bytes(buf[start:end])))
+    return crc == (buf[end] | (buf[end + 1] << 8))
 
 
 def _parse_mavlink_packets(buf: bytes) -> tuple[list, bytes]:
-    """Parse MAVLink bytes (v1 and v2). Returns ([(msgid, payload), ...], remainder).
+    """Parse MAVLink bytes (v1 and v2). Returns ([(msgid, payload, crc_ok), ...], remainder).
 
     The remainder is the trailing bytes that could not form a complete packet;
     prepend it to the next chunk for correct stream reassembly across DroneBridge
@@ -81,7 +102,7 @@ def _parse_mavlink_packets(buf: bytes) -> tuple[list, bytes]:
             if i + tot > len(buf):
                 break
             msgid = buf[i + 7] | (buf[i + 8] << 8) | (buf[i + 9] << 16)
-            out.append((msgid, bytes(buf[i + 10: i + 10 + ln])))
+            out.append((msgid, bytes(buf[i + 10: i + 10 + ln]), _crc_ok(buf, i + 1, i + 10 + ln, msgid)))
             i += tot
         elif b == MAVLINK_V1_MAGIC and i + 6 <= len(buf):
             ln = buf[i + 1]
@@ -89,7 +110,7 @@ def _parse_mavlink_packets(buf: bytes) -> tuple[list, bytes]:
             if i + tot > len(buf):
                 break
             msgid = buf[i + 5]
-            out.append((msgid, bytes(buf[i + 6: i + 6 + ln])))
+            out.append((msgid, bytes(buf[i + 6: i + 6 + ln]), _crc_ok(buf, i + 1, i + 6 + ln, msgid)))
             i += tot
         else:
             i += 1
@@ -117,6 +138,7 @@ def _extract_nav_from_pcap(pcap_path: Path):
     sys.path.insert(0, str(Path(__file__).parent))
     import pcap_to_csv as P
 
+    _extract_nav_from_pcap.crc_dropped = 0
     results = []
     rest = b""
     seen: dict[bytes, float] = {}  # dedup: wlan0 records each own frame twice
@@ -140,8 +162,11 @@ def _extract_nav_from_pcap(pcap_path: Path):
         chunk = fb[payload_start:payload_end]
         packets, rest = _parse_mavlink_packets(rest + chunk)
 
-        for msgid, payload in packets:
+        for msgid, payload, crc_ok in packets:
             if msgid != MSGID_NAV:
+                continue
+            if not crc_ok:
+                _extract_nav_from_pcap.crc_dropped += 1
                 continue
             n = struct.calcsize(NAV_FMT)
             padded = bytes(payload[:n]).ljust(n, b"\x00")
@@ -228,7 +253,8 @@ def process_mission(pcap_path: Path, ref_csv: Path, out_csv: Path, net_csv: Path
             w.writerow(cols)
             for ts_ns, vals in rows:
                 w.writerow([ts_ns] + list(vals))
-        return f"ok {pcap_path.stem} ({len(rows)} rows, {len(nav_msgs)} msgs)"
+        return (f"ok {pcap_path.stem} ({len(rows)} rows, {len(nav_msgs)} msgs, "
+                f"{_extract_nav_from_pcap.crc_dropped} dropped by checksum)")
     except Exception as e:
         return f"error {pcap_path.stem}: {e}"
 
@@ -288,7 +314,7 @@ def main():
         for fut in as_completed(futs):
             done += 1
             msg = fut.result()
-            if done % 100 == 0 or "error" in msg or "no nav" in msg:
+            if done % 100 == 0 or "error" in msg or "no nav" in msg or not msg.endswith(" 0 dropped by checksum)"):
                 print(f"[{done}/{len(tasks)}] {msg}", flush=True)
     print("done", flush=True)
 
