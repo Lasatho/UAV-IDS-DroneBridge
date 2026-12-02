@@ -145,6 +145,7 @@ class RSSM(AnomalyDetectionModel):
         ac: bool = False,
         ac_action_group: str = "SERVO_OUTPUT_RAW",
         ac_radio_groups: list[str] | None = None,
+        ac_prior_extra: list[str] | None = None,
         overshoot_loss: str = "mse",
         overshoot_huber_delta: float = 1.0,
         hetero_decoder: bool = False,
@@ -287,6 +288,8 @@ class RSSM(AnomalyDetectionModel):
         # Observation embedding
         self.obs_encoder = _mlp(num_features + n_abs + n_flags, hidden_dim, hidden_dim)
 
+        self.hidden_dim = hidden_dim  # retained for _init_ac prior rebuild (ac_prior_extra)
+
         # Deterministic path
         self.gru = nn.GRUCell(stochastic_dim, deterministic_dim)
 
@@ -329,7 +332,7 @@ class RSSM(AnomalyDetectionModel):
         else:
             self.var_head = (_mlp(deterministic_dim + stochastic_dim + extra, hidden_dim, num_features)
                              if self.predict_var else None)
-        self._init_ac(ac, ac_action_group, ac_radio_groups)
+        self._init_ac(ac, ac_action_group, ac_radio_groups, ac_prior_extra)
         self._init_stage2(overshoot_loss, overshoot_huber_delta, hetero_decoder, var_floor, ac_heads, ac_head_weight,
                           deterministic_dim, hidden_dim, ac_head_seed)
 
@@ -385,7 +388,7 @@ class RSSM(AnomalyDetectionModel):
         lv = self.var_head(feat).clamp(-10.0, 8.0)
         return lv if self.var_logfloor is None else torch.maximum(lv, self.var_logfloor)
 
-    def _init_ac(self, ac, action_group, radio_groups):
+    def _init_ac(self, ac, action_group, radio_groups, prior_extra=None):
         """ac (opt-in, RSSM-AC stage 1, Vault Training/entwurf_rssm_ac, approved Lasse 2026-11-26):
         action input: h_t = GRU(h_{t-1}, [z_{t-1}, a_{t-1}]) with a = the channels of the action group (servo outputs,
         model input space; a_{-1} := a_0 or the previous observation of the chunk), zeroed while the action group is
@@ -393,10 +396,15 @@ class RSSM(AnomalyDetectionModel):
         one-way radio: the encoder never sees the radio channels (zeroed; the group flags carry no values), and the
         decoder's extra input (own_input base) carries no radio values, so h, z and every physical prediction are
         independent of the radio; the radio channels are predicted as their own previous value plus the change the
-        physical state explains (predict_increment). Group masking from a random step: group_mask_start_max."""
+        physical state explains (predict_increment). Group masking from a random step: group_mask_start_max.
+        prior_extra (K-b, Vault Training/entwurf_rssm_ac 13.3): extra groups fed to prior_net at the same tick t
+        (not to the GRU, which keeps delayed actions a_{t-1}). Only groups that are NOT reconstruction targets (i.e.
+        not predicted by the decoder) may appear here. Those channels are excluded from the reconstruction and
+        anomaly-score losses to avoid the prior shortcutting through z to reconstruct its own conditioning input."""
         self.ac = bool(ac)
         self.ac_action_group = action_group
         if not self.ac:
+            self.ac_prior_extra = None
             return
         if not self.groups or not self.group_names:
             raise ValueError("ac needs groups with group_names (group_mask_prob > 0)")
@@ -414,6 +422,21 @@ class RSSM(AnomalyDetectionModel):
         self.register_buffer("ac_act_idx", torch.tensor(act, dtype=torch.long), persistent=False)
         self.register_buffer("ac_keep", keep, persistent=False)
         self.gru = nn.GRUCell(self.stochastic_dim + len(act), self.deterministic_dim)
+        # K-b: prior conditioning on same-tick extra groups (not GRU input, not reconstruction target)
+        self.ac_prior_extra = list(prior_extra) if prior_extra else None
+        if self.ac_prior_extra:
+            for g in prior_extra:
+                if g not in names:
+                    raise ValueError(f"ac_prior_extra group {g!r} not in {names}")
+            extra_idx = []
+            for g in prior_extra:
+                extra_idx.extend(self.groups[names.index(g)])
+            nav_dim = len(extra_idx)
+            self.register_buffer("ac_prior_extra_idx", torch.tensor(extra_idx, dtype=torch.long), persistent=False)
+            self.prior_net = _mlp(self.deterministic_dim + nav_dim, self.hidden_dim, 2 * self.stochastic_dim)
+            excl = torch.zeros(self.num_features)
+            excl[extra_idx] = 1.0
+            self.register_buffer("ac_prior_extra_recon_excl", excl, persistent=False)
 
     # ------------------------------------------------------------------
 
@@ -575,7 +598,11 @@ class RSSM(AnomalyDetectionModel):
             if self.hidden_base == "own_input":
                 fl_t = flags_in if gstart is None else flags_in * (gstart <= t).unsqueeze(1).float()
 
-            mu_p, ls_p = self._split_stats(self.prior_net(h))
+            if self.ac_prior_extra:
+                k_t = x[:, t, self.ac_prior_extra_idx]
+                mu_p, ls_p = self._split_stats(self.prior_net(torch.cat([h, k_t], dim=-1)))
+            else:
+                mu_p, ls_p = self._split_stats(self.prior_net(h))
             mu_q, ls_q = self._split_stats(
                 self.posterior_net(torch.cat([h, obs_emb[:, t]], dim=-1))
             )
@@ -680,7 +707,11 @@ class RSSM(AnomalyDetectionModel):
                 h = self.gru(torch.cat([z, a], dim=-1), h)
             else:
                 h = self.gru(z, h)
-            mu_p, ls_p = self._split_stats(self.prior_net(h))
+            if self.ac_prior_extra:
+                k_t = x[:, starts + d][:, :, self.ac_prior_extra_idx].reshape(B * K, -1)
+                mu_p, ls_p = self._split_stats(self.prior_net(torch.cat([h, k_t], dim=-1)))
+            else:
+                mu_p, ls_p = self._split_stats(self.prior_net(h))
             z = mu_p + ls_p.exp() * torch.randn_like(mu_p) if sample else mu_p
             tq = starts + d
             mq = out["mu_q"][:, tq].reshape(B * K, -1).detach(); lq = out["ls_q"][:, tq].reshape(B * K, -1).detach()
@@ -694,14 +725,29 @@ class RSSM(AnomalyDetectionModel):
     # Interface
     # ------------------------------------------------------------------
 
+    def _target_keep(self) -> torch.Tensor | None:
+        """(F,) 1 for prediction targets, 0 for ac_prior_extra channels (conditioning inputs, Vault entwurf_rssm_ac 13.3);
+        None without ac_prior_extra. Applied to every per-element training loss (recon, hetero recon, variance NLL,
+        overshooting) so the decoder output of these channels gets no gradient."""
+        excl = getattr(self, "ac_prior_extra_recon_excl", None)
+        return None if excl is None else 1.0 - excl
+
     def _recon_loss(self, pred: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
-        if self.loss_w is None:
-            return F.mse_loss(pred, x)
-        return ((pred - x) ** 2 * self.loss_w).mean()
+        se = (pred - x) ** 2
+        if self.loss_w is not None:
+            se = se * self.loss_w
+        excl = getattr(self, "ac_prior_extra_recon_excl", None)
+        if excl is not None:
+            se = se * (1.0 - excl)
+        return se.mean()
 
     def _recon_loss_balanced(self, pred, x, gmask, gstart, total):
         """recon_mode_balance: per-mode normalized recon loss (see __init__); total = the usual _recon_loss."""
-        se = (pred - x) ** 2 * (self.loss_w if self.loss_w is not None else 1.0)
+        w = self.loss_w if self.loss_w is not None else 1.0
+        excl = getattr(self, "ac_prior_extra_recon_excl", None)
+        if excl is not None:
+            w = w * (1.0 - excl) if not isinstance(w, float) else (1.0 - excl)
+        se = (pred - x) ** 2 * w
         hid = (gmask.float() @ self.group_member).clamp(max=1.0).bool().unsqueeze(1).expand_as(se)  # (B, T, F)
         if gstart is not None:
             hid = hid & (torch.arange(se.shape[1], device=se.device).view(1, -1, 1) >= gstart.view(-1, 1, 1))
@@ -719,7 +765,9 @@ class RSSM(AnomalyDetectionModel):
         out = self._rollout(batch, use_posterior=True, gmask=gmask, return_latents=os_on or heads_on, gstart=gstart)
         if getattr(self, "hetero_decoder", False):  # stage 2: Gaussian NLL of the posterior prediction (mean and variance)
             lv = out["logvar_post"]
-            recon_loss = (0.5 * (lv + (out["recon_post"] - out["x"]) ** 2 * torch.exp(-lv))).mean()
+            el = 0.5 * (lv + (out["recon_post"] - out["x"]) ** 2 * torch.exp(-lv))
+            keep = self._target_keep()
+            recon_loss = (el * keep).mean() if keep is not None else el.mean()
         else:
             recon_loss = self._recon_loss(out["recon_post"], out["x"])
         if self.recon_mode_balance and gmask is not None and bool(gmask.any()):
@@ -742,7 +790,11 @@ class RSSM(AnomalyDetectionModel):
             "kl_rep": kl_rep.detach(),
         }
         if self.var_head is not None:  # NLL of the variance head, mean and features detached (no effect on the model)
-            nll = self.nll_terms(out, detach_mean=True)[:, self.score_burn_in:].mean()
+            nll = self.nll_terms(out, detach_mean=True)
+            keep = self._target_keep()
+            if keep is not None:
+                nll = nll * keep
+            nll = nll[:, self.score_burn_in:].mean()
             loss = loss + self.var_weight * nll; res["loss"] = loss; res["var_nll"] = nll.detach()
         if os_on:  # overshooting (levers b1/b2)
             T = out["x"].shape[1]; D = self.overshoot_horizon
@@ -757,9 +809,15 @@ class RSSM(AnomalyDetectionModel):
                     r = os_["pred"] - tgt
                     if self.loss_w is not None:
                         r = r * self.loss_w.sqrt()
+                    keep = self._target_keep()
+                    if keep is not None:
+                        r = r * keep
                     os_obs = F.huber_loss(r, torch.zeros_like(r), delta=self.overshoot_huber_delta)
                 else:
                     err = (os_["pred"] - tgt) ** 2
+                    keep = self._target_keep()
+                    if keep is not None:
+                        err = err * keep
                     os_obs = (err * self.loss_w).mean() if self.loss_w is not None else err.mean()
                 loss = loss + self.overshoot_obs_weight * os_obs; res["os_obs"] = os_obs.detach()
             res["loss"] = loss
@@ -839,10 +897,13 @@ class RSSM(AnomalyDetectionModel):
 
     @torch.no_grad()
     def element_scores(self, batch: torch.Tensor) -> torch.Tensor:
-        """Per-element score (B, T, F) of anomaly_score (squared error or NLL, by score_mode), for group tools."""
+        """Per-element score (B, T, F) of anomaly_score (squared error or NLL, by score_mode), for group tools.
+        Channels in ac_prior_extra_recon_excl are zeroed (they are conditioning inputs, not prediction targets)."""
         self.eval()
         out = self._rollout(batch, use_posterior=False)
-        return self.nll_terms(out) if self.score_mode == "nll" else (out["recon_prior"] - out["x"]) ** 2
+        sc = self.nll_terms(out) if self.score_mode == "nll" else (out["recon_prior"] - out["x"]) ** 2
+        excl = getattr(self, "ac_prior_extra_recon_excl", None)
+        return sc * (1.0 - excl) if excl is not None else sc
 
     @torch.no_grad()
     def set_scores(self, batch: torch.Tensor, sets: list[list[str]] | None = None) -> torch.Tensor:
@@ -874,4 +935,7 @@ class RSSM(AnomalyDetectionModel):
         # One-step prediction error from the prior: how well does the
         # learned dynamics model predict the next observation?
         err = (out["recon_prior"] - out["x"]) ** 2  # (B, T, F)
+        excl = getattr(self, "ac_prior_extra_recon_excl", None)
+        if excl is not None:
+            err = err * (1.0 - excl)
         return err[:, self.score_burn_in:].mean(dim=(1, 2))
