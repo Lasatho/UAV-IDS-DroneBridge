@@ -9,24 +9,27 @@ existing telemetry CSVs. Only NAV_CONTROLLER_OUTPUT is extracted: it is the
 only command type with a measurable contribution to prediction quality at patch
 level (+0.10 R² on IMU and attitude, Vault Training/entwurf_mts_jepa_ac 17.8).
 
-Clock alignment: pcap_onboard and the telemetry CSVs share the same
-host_timestamp_ns clock (both recorded on the drone). The RAW_IMU CSV is used
-as the grid reference; each NAV_CONTROLLER_OUTPUT message is mapped to the
-nearest grid tick by last-value hold (closest tick at or after the message).
+Clock alignment: the pcap timestamps are epoch time, the telemetry CSVs use
+host_timestamp_ns = time.monotonic_ns() of the capture host. The per-mission
+offset (epoch - monotonic) is taken from the network CSV of the same pcap
+(pcap_to_csv.py output: timestamp_s and host_timestamp_ns per frame). The
+RAW_IMU CSV is the grid reference; each grid tick holds the most recent
+NAV_CONTROLLER_OUTPUT message at or before it (last-value hold).
 
 Validity check (no full CRC, following command_data.py): float fields with
 |value| >= 1e6 or non-finite values indicate garbled frames and are dropped.
 
-Output columns (prefixed to match features.py conventions):
-  host_timestamp_ns, NAV_CONTROLLER_OUTPUT_nav_roll, _nav_pitch,
-  _alt_error, _aspd_error, _xtrack_error, _nav_bearing, _target_bearing,
-  _wp_dist
+Output columns (unprefixed; preprocessing.py adds the message-type prefix
+as for the other telemetry CSVs):
+  host_timestamp_ns, nav_roll, nav_pitch, alt_error, aspd_error,
+  xtrack_error, nav_bearing, target_bearing, wp_dist
 
 Usage:
     # single mission
     python3 data/pcap_commands_to_csv.py \\
         --pcap dataset/pcap_onboard/mission_40001.pcap \\
         --ref  dataset/telemetry_onboard/mission_40001_RAW_IMU.csv \\
+        --net  dataset/network_onboard/mission_40001_network.csv \\
         --out  dataset/telemetry_onboard/mission_40001_NAV_CONTROLLER_OUTPUT.csv
 
     # batch over a manifest
@@ -34,6 +37,7 @@ Usage:
         --manifest dataset/missions_manifest_ekf3_tr0.csv \\
         --pcap-dir  dataset/pcap_onboard \\
         --ref-dir   dataset/telemetry_onboard \\
+        --net-dir   dataset/network_onboard \\
         --out-dir   dataset/telemetry_onboard \\
         [--workers N] [--skip-existing]
 """
@@ -52,7 +56,7 @@ from pathlib import Path
 MAVLINK_V2_MAGIC = 0xFD
 MAVLINK_V1_MAGIC = 0xFE
 MSGID_NAV = 62  # NAV_CONTROLLER_OUTPUT
-NAV_FMT = "<fffffhHH"  # nav_roll, nav_pitch, alt_error, aspd_error, xtrack_error,
+NAV_FMT = "<fffffhhH"  # nav_roll, nav_pitch, alt_error, aspd_error, xtrack_error,
                         # nav_bearing (int16), target_bearing (int16), wp_dist (uint16)
 NAV_FIELDS = ["nav_roll", "nav_pitch", "alt_error", "aspd_error", "xtrack_error",
               "nav_bearing", "target_bearing", "wp_dist"]
@@ -160,12 +164,28 @@ def _read_grid_timestamps(ref_csv: Path) -> list[int]:
         return [int(r["host_timestamp_ns"]) for r in csv.DictReader(f)]
 
 
-def _align_to_grid(nav_msgs: list, grid_ns: list[int]) -> list[tuple]:
-    """Last-value hold: for each grid tick, use the most recent NAV message."""
+def _clock_offset_ns(net_csv: Path) -> int:
+    """epoch - monotonic (ns) of the capture host, from the network CSV of the same pcap."""
+    d = []
+    with open(net_csv, newline="") as f:
+        for r in csv.DictReader(f):
+            sec, _, frac = r["timestamp_s"].partition(".")
+            d.append(int(sec) * 10**9 + int((frac + "000000000")[:9]) - int(r["host_timestamp_ns"]))
+    if not d:
+        raise ValueError(f"empty network CSV {net_csv}")
+    d.sort()
+    if d[-1] - d[0] > 1_000_000:
+        raise ValueError(f"clock offset not constant in {net_csv.name}: spread {d[-1] - d[0]} ns")
+    return d[len(d) // 2]
+
+
+def _align_to_grid(nav_msgs: list, grid_ns: list[int], offset_ns: int) -> list[tuple]:
+    """Last-value hold: for each grid tick, use the most recent NAV message.
+    Ticks before the first NAV message hold the first message."""
     if not nav_msgs or not grid_ns:
         return []
-    # Convert pcap timestamps (seconds, float) to nanoseconds
-    nav_ns = [(int(ts * 1e9), vals) for ts, vals in nav_msgs]
+    # pcap epoch seconds -> host monotonic nanoseconds
+    nav_ns = [(round(ts * 1e9) - offset_ns, vals) for ts, vals in nav_msgs]
     nav_ns.sort(key=lambda x: x[0])
 
     out = []
@@ -185,7 +205,7 @@ def _align_to_grid(nav_msgs: list, grid_ns: list[int]) -> list[tuple]:
     return out
 
 
-def process_mission(pcap_path: Path, ref_csv: Path, out_csv: Path,
+def process_mission(pcap_path: Path, ref_csv: Path, out_csv: Path, net_csv: Path,
                     skip_existing: bool = False) -> str:
     if skip_existing and out_csv.exists():
         return f"skip {pcap_path.stem}"
@@ -196,8 +216,12 @@ def process_mission(pcap_path: Path, ref_csv: Path, out_csv: Path,
         nav_msgs = _extract_nav_from_pcap(pcap_path)
         if not nav_msgs:
             return f"no nav {pcap_path.stem}"
-        rows = _align_to_grid(nav_msgs, grid)
-        prefix = "NAV_CONTROLLER_OUTPUT_"
+        offset = _clock_offset_ns(net_csv)
+        first, last = round(nav_msgs[0][0] * 1e9) - offset, round(nav_msgs[-1][0] * 1e9) - offset
+        if first > grid[-1] or last < grid[0]:
+            return f"error {pcap_path.stem}: NAV time range does not overlap the telemetry grid"
+        rows = _align_to_grid(nav_msgs, grid, offset)
+        prefix = ""
         cols = ["host_timestamp_ns"] + [prefix + f for f in NAV_FIELDS]
         with open(out_csv, "w", newline="") as f:
             w = csv.writer(f)
@@ -221,24 +245,26 @@ def main():
     mode.add_argument("--manifest", type=Path, help="CSV manifest with mission_id column")
     ap.add_argument("--ref", type=Path, help="single RAW_IMU CSV (single-file mode)")
     ap.add_argument("--out", type=Path, help="output CSV (single-file mode)")
+    ap.add_argument("--net", type=Path, help="network CSV of the same pcap (single-file mode, clock offset)")
     ap.add_argument("--pcap-dir", type=Path, help="pcap_onboard directory (batch mode)")
     ap.add_argument("--ref-dir", type=Path, help="telemetry_onboard directory (batch mode)")
     ap.add_argument("--out-dir", type=Path, help="output directory (batch mode)")
+    ap.add_argument("--net-dir", type=Path, help="network_onboard directory (batch mode, clock offset)")
     ap.add_argument("--workers", type=int, default=4, help="parallel workers (batch)")
     ap.add_argument("--skip-existing", action="store_true",
                     help="skip missions whose output CSV already exists")
     args = ap.parse_args()
 
     if args.pcap:
-        if not args.ref or not args.out:
-            ap.error("--pcap requires --ref and --out")
-        result = process_mission(args.pcap, args.ref, args.out, args.skip_existing)
+        if not args.ref or not args.out or not args.net:
+            ap.error("--pcap requires --ref, --out and --net")
+        result = process_mission(args.pcap, args.ref, args.out, args.net, args.skip_existing)
         print(result)
         return
 
     # Batch mode
-    if not args.pcap_dir or not args.ref_dir or not args.out_dir:
-        ap.error("--manifest requires --pcap-dir, --ref-dir, and --out-dir")
+    if not args.pcap_dir or not args.ref_dir or not args.out_dir or not args.net_dir:
+        ap.error("--manifest requires --pcap-dir, --ref-dir, --out-dir and --net-dir")
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
     with open(args.manifest, newline="") as f:
@@ -250,14 +276,15 @@ def main():
         pcap = args.pcap_dir / f"{mid}.pcap"
         ref = args.ref_dir / f"{mid}_RAW_IMU.csv"
         out = args.out_dir / f"{mid}_NAV_CONTROLLER_OUTPUT.csv"
-        if pcap.exists() and ref.exists():
-            tasks.append((pcap, ref, out))
+        net = args.net_dir / f"{mid}_network.csv"
+        if pcap.exists() and ref.exists() and net.exists():
+            tasks.append((pcap, ref, out, net))
 
     print(f"{len(tasks)} missions to process", flush=True)
     done = 0
     with ProcessPoolExecutor(max_workers=args.workers) as ex:
-        futs = {ex.submit(process_mission, p, r, o, args.skip_existing): p
-                for p, r, o in tasks}
+        futs = {ex.submit(process_mission, p, r, o, n, args.skip_existing): p
+                for p, r, o, n in tasks}
         for fut in as_completed(futs):
             done += 1
             msg = fut.result()
