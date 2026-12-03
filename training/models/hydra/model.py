@@ -103,6 +103,7 @@ class Hydra(AnomalyDetectionModel):
         exclude_channels: list[str] | None = None,
         window_relative: dict | None = None,
         branch_data: dict | None = None,
+        train_branches: list[str] | None = None,
     ):
         super().__init__(num_features, window_length)
         from .. import build_model  # registry (avoids the import cycle at module load)
@@ -113,13 +114,21 @@ class Hydra(AnomalyDetectionModel):
         self.family = family
         self.columns = list(columns)
         self.win_rel = WindowRelative(window_relative) if window_relative else None
-        self.branch_names = list(branches)
+        # train_branches (opt-in, default all): build only these branches, so the branches can be trained in parallel
+        # processes (Vault entwurf_hydra 10.3 option 3); merge_branch_states joins them into the full Hydra
+        self.train_branches = list(train_branches) if train_branches else None
+        if self.train_branches and [b for b in self.train_branches if b not in branches]:
+            raise ValueError(f"train_branches not in branches: {self.train_branches}")
+        self.branch_names = [n for n in branches if not self.train_branches or n in self.train_branches]
         self.branch = nn.ModuleDict()
-        for name, spec in branches.items():
+        for name in self.branch_names:
+            spec = branches[name]
             idx, cfg = branch_config(family, base, spec, columns, exclude_channels, (branch_data or {}).get(name))
             self.register_buffer(f"idx_{name}", torch.tensor(idx, dtype=torch.long), persistent=False)
             self.branch[name] = build_model(family, num_features=len(idx), window_length=window_length, model_cfg=cfg)
         self.targets = {n: list(branches[n]["targets"]) for n in self.branch_names}
+        self._cfg = {"family": family, "base": base, "branches": branches, "columns": columns,
+                     "exclude_channels": exclude_channels, "window_relative": window_relative, "branch_data": branch_data}
         cols = self.column_names()
         # robust normalization of the score columns (calibrate); persistent, so a checkpoint keeps it
         self.register_buffer("calib_med", torch.zeros(len(cols)))
@@ -237,3 +246,45 @@ class Hydra(AnomalyDetectionModel):
     @torch.no_grad()
     def anomaly_score(self, batch: torch.Tensor) -> torch.Tensor:
         return self.normalized_columns(batch).max(1).values
+
+    # ------------------------------------------------------------------
+    # Branch processes and export
+    # ------------------------------------------------------------------
+
+    def merge_branch_states(self, parts: list[dict]) -> None:
+        """Load the branches of this (full) Hydra from the state dicts of Hydra checkpoints trained with
+        train_branches; every branch must come from exactly one part."""
+        seen = set()
+        for sd in parts:
+            names = {k.split(".")[1] for k in sd if k.startswith("branch.")}
+            dup = names & seen
+            if dup:
+                raise ValueError(f"branches in more than one part: {sorted(dup)}")
+            seen |= names
+            for n in names:
+                pre = f"branch.{n}."
+                self.branch[n].load_state_dict({k[len(pre):]: v for k, v in sd.items() if k.startswith(pre)}, strict=True)
+        missing = set(self.branch_names) - seen
+        if missing:
+            raise ValueError(f"branches without a part: {sorted(missing)}")
+
+    def export_branch(self, name: str) -> dict:
+        """Branch `name` as a standalone model of its family: {"family", "config" (constructor options with
+        window_relative restricted to the branch channels), "columns" (input columns, in order), "state"}. Its input is
+        the raw window restricted to `columns`; window_relative is exact because every origin channel of the branch
+        lies inside the branch (checked)."""
+        c = self._cfg
+        idx, cfg = branch_config(c["family"], c["base"], c["branches"][name], c["columns"], c["exclude_channels"] or (),
+                                 (c["branch_data"] or {}).get(name))
+        wr = c["window_relative"]
+        if wr:
+            pos = {g: i for i, g in enumerate(idx)}
+            keep = [k for k, j in enumerate(wr["idx"]) if j in pos]
+            bad = [wr["columns"][k] for k in keep if wr["origin"][k] not in pos]
+            if bad:
+                raise ValueError(f"branch {name}: window_relative origin outside the branch for {bad}")
+            cfg["window_relative"] = {key: ([pos[wr[key][k]] for k in keep] if key in ("idx", "origin")
+                                            else [wr[key][k] for k in keep]) for key in wr}
+        return {"family": c["family"], "config": cfg, "columns": [c["columns"][i] for i in idx],
+                "state": self.branch[name].state_dict()}
+
