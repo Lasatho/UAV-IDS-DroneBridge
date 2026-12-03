@@ -932,7 +932,7 @@ class RSSM(AnomalyDetectionModel):
     def anomaly_score(self, batch: torch.Tensor) -> torch.Tensor:
         self.eval()
         if self.score_mode == "nll":
-            return self.element_scores(batch)[:, self.score_burn_in:].mean(dim=(1, 2))
+            return self._window_target_mean(self.element_scores(batch)[:, self.score_burn_in:])
         out = self._rollout(batch, use_posterior=False)
         # One-step prediction error from the prior: how well does the
         # learned dynamics model predict the next observation?
@@ -940,4 +940,13 @@ class RSSM(AnomalyDetectionModel):
         excl = getattr(self, "ac_prior_extra_recon_excl", None)
         if excl is not None:
             err = err * (1.0 - excl)
-        return err[:, self.score_burn_in:].mean(dim=(1, 2))
+        return self._window_target_mean(err[:, self.score_burn_in:])
+
+    def _window_target_mean(self, el: torch.Tensor) -> torch.Tensor:
+        """Window score (B,) from per-element scores (B, T, F): mean over time and the prediction-target channels only,
+        so with ac_prior_extra the score has the scale of the group scores of the evaluation tools (the zeroed
+        conditioning channels are not in the denominator); without ac_prior_extra the plain mean."""
+        keep = self._target_keep()
+        if keep is None:
+            return el.mean(dim=(1, 2))
+        return (el * keep).sum(-1).mean(1) / keep.sum()
