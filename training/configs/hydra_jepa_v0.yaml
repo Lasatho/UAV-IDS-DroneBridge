@@ -1,0 +1,92 @@
+# === Hydra v0, MTS-JEPA family (Vault Training/entwurf_hydra, approved Lasse 2026-12-03) ===
+# Usage (contains the on-board data settings of configs/onboard.yaml plus NAV_CONTROLLER_OUTPUT):
+#   cd training && python train.py --experiment configs/hydra_jepa_v0.yaml
+# Base = MTS-JEPA-AC2 (C + stage 1 + stage 2, deploy_20261130_confirm),
+# hidinv (inverse dynamics) in imu and open, smaller encoder per branch (budget <= 1.5 x parameters of AC2).
+
+data:
+  dataset_dir: "../dataset"
+  mission_manifest: "${data.dataset_dir}/missions_manifest_v3_merged.csv"
+  telemetry_dir: "${data.dataset_dir}/telemetry_onboard_nav"
+  network_dir: "${data.dataset_dir}/network_onboard"
+  heading_repr: sincos
+  position_repr: rel_start
+  window_relative: true
+  features:
+    network_up: false
+    network_down: false
+    radio_up: true
+    radio_down: true
+    NAV_CONTROLLER_OUTPUT: true
+
+model:
+  name: hydra
+  hydra:
+    family: mts_jepa
+    exclude_channels:
+      - NAV_CONTROLLER_OUTPUT__alt_error
+      - NAV_CONTROLLER_OUTPUT__aspd_error
+      - NAV_CONTROLLER_OUTPUT__xtrack_error
+      - NAV_CONTROLLER_OUTPUT__target_bearing
+      - NAV_CONTROLLER_OUTPUT__wp_dist
+    base:
+      patch_length: 8
+      embed_dim: 128
+      depth: 5
+      num_heads: 4
+      predictor_depth: 1
+      mask_ratio: 0.6
+      ema_decay: 0.996
+      group_tokens: true
+      target_attn: group
+      target_no_dropout: true
+      vc_weight: 0.001
+      vc_no_dropout: true
+      inv_weight: 1.0
+      inv_noise: 0.05
+      recon_weight: 0.01
+      ac_var_head: true
+      ac_heads: true
+      ac_head_weight: 0.01
+    branches:
+      pos:
+        targets: [GLOBAL_POSITION_INT, GPS_RAW_INT]
+        context: [RAW_IMU, SCALED_PRESSURE]
+        action: SERVO_OUTPUT_RAW
+        overrides: {ac_heads: false}
+      imu:                                                               # hidinv + horizon 0
+        targets: [RAW_IMU]
+        context: [GLOBAL_POSITION_INT, GPS_RAW_INT, SCALED_PRESSURE]
+        action: SERVO_OUTPUT_RAW
+        overrides: {ac_h0: true, ac_h0_weight: 1.0, ac_score_query: h0}
+      servo:
+        targets: [SERVO_OUTPUT_RAW]
+        context: [RAW_IMU, GLOBAL_POSITION_INT]
+        action: NAV_CONTROLLER_OUTPUT
+        overrides: {ac_heads: false}
+      ctrl:
+        targets: [RAW_IMU, GLOBAL_POSITION_INT]
+        action: NAV_CONTROLLER_OUTPUT
+        overrides: {ac_heads: false}
+      radio:                                                             # no action: nominal action group, blocked
+        targets: [radio_up, radio_down]
+        action: radio_up
+        overrides: {ac_heads: false, ac_use_action: false, ac_radio_groups: []}
+      open:                                                              # hidinv with stop-gradient (sg)
+        targets: [GLOBAL_POSITION_INT, GPS_RAW_INT, RAW_IMU, SCALED_PRESSURE, SERVO_OUTPUT_RAW]
+        action: SERVO_OUTPUT_RAW
+        overrides: {ac_inv_sg: true, depth: 4}
+
+training:
+  epochs: 100
+  lr: 0.0001929941279394017
+  weight_decay: 1.5755336722292258e-05
+  scheduler: cosine
+  warmup_epochs: 1
+  warmup_unit: step
+  grad_clip_norm: 1.0
+  early_stopping_patience: 15
+  save_every_n_epochs: 1
+  select_metric: loss
+  amp: true
+  spike_log: true

@@ -346,20 +346,12 @@ def _window_level_options(cfg, name, loaders, norm, stateful) -> None:
         x = WindowRelative(mcfg["window_relative"])(x)
     sd = (x[:, 1:] - x[:, :-1]).reshape(-1, x.shape[-1]).std(0).numpy().astype(np.float64)  # step sd, model input space
     if inv:
-        # model.mts_jepa.inv_noise_scale=step: invariance noise per channel in units of the sd of its step within a
-        # window (around the mean step of the window, so a steady motion does not count as noise; as inv_scale.py),
-        # mean over the windows
-        sdw = (x[:, 1:] - x[:, :-1]).std(1).mean(0).numpy().astype(np.float64)
-        sdi = np.where(sdw > 1e-6, sdw, 0.0)
+        sdi = _inv_noise_sd(x)
         mcfg["inv_noise_sd"] = [float(v) for v in sdi]
         logger.info("inv_noise_scale step: step sd min %.3g, median %.3g, max %.3g (%s), %d constant channels without noise",
                     sdi[sdi > 0].min(), np.median(sdi[sdi > 0]), sdi.max(), cols[int(np.argmax(sdi))], int((sdi == 0).sum()))
     if vf:
-        # model.rssm.hetero_decoder (stage 2): variance floor per channel = noise floor of the normal data in model input
-        # space, robust white-noise estimate from the second difference within windows (sd = 1.4826 MAD / sqrt 6, smooth
-        # motion has almost no second difference), at least 1e-6 (constant channels)
-        d2 = (x[:, 2:] - 2 * x[:, 1:-1] + x[:, :-2]).reshape(-1, x.shape[-1]).abs().median(0).values.numpy().astype(np.float64)
-        fl = np.maximum((1.4826 * d2 / np.sqrt(6.0)) ** 2, 1e-6)
+        fl = _var_floor(x)
         mcfg["var_floor"] = [float(v) for v in fl]
         logger.info("var_floor (noise floor): sd min %.3g, median %.3g, max %.3g (%s), %d channels at 1e-3", np.sqrt(fl.min()),
                     np.sqrt(np.median(fl)), np.sqrt(fl.max()), cols[int(np.argmax(fl))], int((fl <= 1e-6).sum()))
@@ -369,18 +361,86 @@ def _window_level_options(cfg, name, loaders, norm, stateful) -> None:
         # without the extra groups; their own weight is irrelevant (set to 1)
         extra = set(mcfg.get("ac_prior_extra") or [])
         tgt = np.array([c.split("__")[0] not in extra for c in cols])
-        ok = (sd > 1e-6) & tgt
-        w = np.ones_like(sd)
-        w[ok] = 1.0 / sd[ok] ** (2 if mcfg["loss_weight"] == "step" else 1)
-        fl = float(mcfg.get("loss_weight_floor", 0.0) or 0.0)
-        if fl > 0:  # model.rssm.loss_weight_floor: lower bound as a fraction of the median weight (see models/rssm)
-            lo = fl * np.median(w[ok]); nf = int((w[ok] < lo).sum()); w[ok] = np.maximum(w[ok], lo)
-            logger.info("loss_weight_floor %.3g x median: %d channels raised", fl, nf)
-        w[~ok & tgt] = np.median(w[ok])  # constant channels: typical weight
-        w[tgt] = w[tgt] / w[tgt].mean(); w[~tgt] = 1.0
+        w = _loss_weights(sd, tgt, mcfg["loss_weight"], float(mcfg.get("loss_weight_floor", 0.0) or 0.0))
         mcfg["loss_weights"] = [float(v) for v in w]
         logger.info("loss_weight %s: min %.3g, median %.3g, max %.3g (%s)", mcfg["loss_weight"], w.min(), np.median(w),
                     w.max(), cols[int(np.argmax(w))])
+
+
+def _inv_noise_sd(x: torch.Tensor) -> np.ndarray:
+    """model.mts_jepa.inv_noise_scale=step: invariance noise per channel in units of the sd of its step within a window
+    (around the mean step of the window, so a steady motion does not count as noise; as inv_scale.py), mean over the
+    windows; constant channels 0."""
+    sdw = (x[:, 1:] - x[:, :-1]).std(1).mean(0).numpy().astype(np.float64)
+    return np.where(sdw > 1e-6, sdw, 0.0)
+
+
+def _var_floor(x: torch.Tensor) -> np.ndarray:
+    """model.rssm.hetero_decoder (stage 2): variance floor per channel = noise floor of the normal data in model input
+    space, robust white-noise estimate from the second difference within windows (sd = 1.4826 MAD / sqrt 6, smooth
+    motion has almost no second difference), at least 1e-6 (constant channels)."""
+    d2 = (x[:, 2:] - 2 * x[:, 1:-1] + x[:, :-2]).reshape(-1, x.shape[-1]).abs().median(0).values.numpy().astype(np.float64)
+    return np.maximum((1.4826 * d2 / np.sqrt(6.0)) ** 2, 1e-6)
+
+
+def _loss_weights(sd: np.ndarray, tgt: np.ndarray, mode: str, floor: float) -> np.ndarray:
+    """model.rssm.loss_weight: weight 1 / sd of the step (^2 for "step") per target channel, mean 1 over the target
+    channels; non-target channels (masked in every loss) are left out of the floor median and the normalization and get
+    weight 1."""
+    ok = (sd > 1e-6) & tgt
+    w = np.ones_like(sd)
+    w[ok] = 1.0 / sd[ok] ** (2 if mode == "step" else 1)
+    if floor > 0:  # model.rssm.loss_weight_floor: lower bound as a fraction of the median weight (see models/rssm)
+        lo = floor * np.median(w[ok]); nf = int((w[ok] < lo).sum()); w[ok] = np.maximum(w[ok], lo)
+        logger.info("loss_weight_floor %.3g x median: %d channels raised", floor, nf)
+    w[~ok & tgt] = np.median(w[ok])  # constant channels: typical weight
+    w[tgt] = w[tgt] / w[tgt].mean(); w[~tgt] = 1.0
+    return w
+
+
+def prepare_hydra_cfg(cfg, loaders, norm, stateful) -> None:
+    """model.hydra (Vault Training/entwurf_hydra): feature columns, window_relative on the full window, and the
+    data-dependent options of every branch, computed for the branch's own channels and targets exactly as
+    _window_level_options does for a single model (loss_weights, var_floor, inv_noise_sd), stored in the config."""
+    from data import get_feature_columns
+    from models.window_relative import build_spec, WindowRelative
+    from models.hydra.model import branch_config
+    if stateful:
+        raise NotImplementedError("Hydra is implemented for windows only")
+    hc = cfg["model"]["hydra"]
+    cols = get_feature_columns(cfg["data"].get("features"), cfg["data"].get("heading_repr", "linear"))
+    if hc.get("columns") and list(hc["columns"]) != cols:
+        raise ValueError("model.hydra.columns does not match the data features")
+    hc["columns"] = cols
+    if hc.get("branch_data") is not None:
+        return
+    ds = loaders["train"].dataset
+    rng = np.random.default_rng(int(cfg["seed"]))
+    W = np.stack([ds[int(i)].numpy() for i in rng.choice(len(ds), min(4000, len(ds)), replace=False)])
+    if bool(cfg["data"].get("window_relative", False)) and not hc.get("window_relative"):
+        hc["window_relative"] = build_spec(cols, norm.mean, norm.std, W, cfg["data"].get("position_repr", "abs"),
+                                           exclude=cfg["data"].get("window_relative_exclude") or ())
+        logger.info("hydra window_relative: %s", hc["window_relative"]["columns"])
+    x = torch.from_numpy(W)
+    if hc.get("window_relative"):
+        x = WindowRelative(hc["window_relative"])(x)
+    bd = {}
+    for name, spec in hc["branches"].items():
+        idx, bc = branch_config(hc["family"], hc["base"], spec, cols, hc.get("exclude_channels") or ())
+        xb = x[:, :, idx]; sub = [cols[i] for i in idx]; d = {}
+        if hc["family"] == "rssm" and str(bc.get("loss_weight", "none")) != "none":
+            sd = (xb[:, 1:] - xb[:, :-1]).reshape(-1, xb.shape[-1]).std(0).numpy().astype(np.float64)
+            tgt = np.array([c.split("__")[0] in set(spec["targets"]) for c in sub])
+            d["loss_weights"] = [float(v) for v in _loss_weights(sd, tgt, bc["loss_weight"],
+                                                                 float(bc.get("loss_weight_floor", 0.0) or 0.0))]
+        if hc["family"] == "rssm" and bool(bc.get("hetero_decoder")):
+            d["var_floor"] = [float(v) for v in _var_floor(xb)]
+        if hc["family"] == "mts_jepa" and bc.get("inv_noise_scale", "none") == "step":
+            d["inv_noise_sd"] = [float(v) for v in _inv_noise_sd(xb)]
+        bd[name] = d
+        logger.info("hydra branch %s: %d channels, groups %s, targets %s, data options %s", name, len(idx),
+                    bc["group_names"], spec["targets"], sorted(d))
+    hc["branch_data"] = bd
 
 
 # ---------------------------------------------------------------------------
@@ -426,7 +486,10 @@ def main() -> None:
 
     # --- Model ---
     name = cfg["model"]["name"]
-    prepare_model_cfg(cfg, name, loaders, norm, stateful)
+    if name == "hydra":
+        prepare_hydra_cfg(cfg, loaders, norm, stateful)
+    else:
+        prepare_model_cfg(cfg, name, loaders, norm, stateful)
     model = build_model(
         name,
         num_features=num_features,

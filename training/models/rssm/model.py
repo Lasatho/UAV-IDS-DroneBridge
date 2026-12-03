@@ -153,6 +153,7 @@ class RSSM(AnomalyDetectionModel):
         ac_heads: bool = False,
         ac_head_weight: float = 0.1,
         ac_head_seed: int = 0,
+        target_groups: list[str] | None = None,
     ):
         super().__init__(num_features, window_length)
         if free_nats_mode not in ("step", "dim"):
@@ -335,6 +336,29 @@ class RSSM(AnomalyDetectionModel):
         self._init_ac(ac, ac_action_group, ac_radio_groups, ac_prior_extra)
         self._init_stage2(overshoot_loss, overshoot_huber_delta, hetero_decoder, var_floor, ac_heads, ac_head_weight,
                           deterministic_dim, hidden_dim, ac_head_seed)
+        self._init_target_groups(target_groups)
+
+    def _init_target_groups(self, target_groups):
+        """target_groups (opt-in, Hydra branches, Vault Training/entwurf_hydra 2): only the channels of these groups are
+        prediction targets; the other groups stay encoder input (context, action) but are masked in every per-element
+        loss and in the score, by the same mechanism as the ac_prior_extra channels (ac_prior_extra_recon_excl,
+        _target_keep). None or all groups = unchanged behaviour (no mask)."""
+        self.target_groups = list(target_groups) if target_groups else None
+        if not self.target_groups:
+            return
+        if not self.groups or not self.group_names:
+            raise ValueError("target_groups needs groups with group_names (group_mask_prob > 0)")
+        unknown = [g for g in self.target_groups if g not in self.group_names]
+        if unknown:
+            raise ValueError(f"target_groups: unknown groups {unknown}")
+        if set(self.target_groups) == set(self.group_names):
+            return
+        old = getattr(self, "ac_prior_extra_recon_excl", None)
+        excl = torch.zeros(self.num_features) if old is None else old.clone()
+        for g, idx in zip(self.group_names, self.groups):
+            if g not in self.target_groups:
+                excl[idx] = 1.0
+        self.register_buffer("ac_prior_extra_recon_excl", excl, persistent=False)
 
     def _init_stage2(self, overshoot_loss, huber_delta, hetero, var_floor, heads, head_weight, det_dim, hid_dim,
                      head_seed=0):

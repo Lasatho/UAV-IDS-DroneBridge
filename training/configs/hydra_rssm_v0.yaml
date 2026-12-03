@@ -1,0 +1,94 @@
+# === Hydra v0, RSSM family (Vault Training/entwurf_hydra, approved Lasse 2026-12-03) ===
+# Usage (contains the on-board data settings of configs/onboard.yaml plus NAV_CONTROLLER_OUTPUT):
+#   cd training && python train.py --experiment configs/hydra_rssm_v0.yaml
+# Base = RSSM-AC2 (stage 2, deploy_20261129_stage2) with the action
+# heads off (ablation later, decision 5) and a smaller state per branch (budget <= 1.5 x parameters of AC2).
+
+data:
+  dataset_dir: "../dataset"
+  mission_manifest: "${data.dataset_dir}/missions_manifest_v3_merged.csv"
+  telemetry_dir: "${data.dataset_dir}/telemetry_onboard_nav"
+  network_dir: "${data.dataset_dir}/network_onboard"
+  heading_repr: sincos
+  position_repr: rel_start
+  window_relative: true
+  features:
+    network_up: false
+    network_down: false
+    radio_up: true
+    radio_down: true
+    NAV_CONTROLLER_OUTPUT: true
+
+model:
+  name: hydra
+  hydra:
+    family: rssm
+    # position-derived NAV fields are computed from the current position (Vault entwurf_mts_jepa_ac 22.7); aspd_error
+    # is constant: only nav_roll, nav_pitch, nav_bearing remain
+    exclude_channels:
+      - NAV_CONTROLLER_OUTPUT__alt_error
+      - NAV_CONTROLLER_OUTPUT__aspd_error
+      - NAV_CONTROLLER_OUTPUT__xtrack_error
+      - NAV_CONTROLLER_OUTPUT__target_bearing
+      - NAV_CONTROLLER_OUTPUT__wp_dist
+    base:
+      stochastic_dim: 32
+      deterministic_dim: 512
+      hidden_dim: 512
+      kl_dyn_beta: 0.4833545894590536
+      kl_rep_beta: 0.1
+      free_nats: 3.6825787689652216
+      score_burn_in: 4
+      predict_increment: true
+      group_mask_prob: 0.3
+      hidden_base: own_input
+      loss_weight: step_sqrt
+      loss_weight_floor: 0.25
+      group_mask_start_max: 32
+      overshoot_horizon: 16
+      overshoot_starts: 4
+      overshoot_obs_weight: 0.1
+      overshoot_loss: huber
+      predict_var: true
+      score_mode: nll
+      hetero_decoder: true
+      ac_heads: false
+    branches:
+      pos:
+        targets: [GLOBAL_POSITION_INT, GPS_RAW_INT]
+        context: [RAW_IMU, SCALED_PRESSURE]
+        action: SERVO_OUTPUT_RAW
+        overrides: {overshoot_horizon: 0, overshoot_obs_weight: 0.0}   # A2: without multi-step loss
+      imu:
+        targets: [RAW_IMU]
+        context: [GLOBAL_POSITION_INT, GPS_RAW_INT, SCALED_PRESSURE]
+        action: SERVO_OUTPUT_RAW
+      servo:
+        targets: [SERVO_OUTPUT_RAW]
+        context: [RAW_IMU, GLOBAL_POSITION_INT]
+        action: NAV_CONTROLLER_OUTPUT
+        prior_extra: [NAV_CONTROLLER_OUTPUT]
+        overrides: {hetero_decoder: false}                               # A1: without NLL decoder
+      ctrl:
+        targets: [RAW_IMU, GLOBAL_POSITION_INT]
+        action: NAV_CONTROLLER_OUTPUT
+        prior_extra: [NAV_CONTROLLER_OUTPUT]
+      radio:
+        targets: [radio_up, radio_down]
+      open:
+        targets: [GLOBAL_POSITION_INT, GPS_RAW_INT, RAW_IMU, SCALED_PRESSURE, SERVO_OUTPUT_RAW]
+        action: SERVO_OUTPUT_RAW
+        overrides: {deterministic_dim: 256}
+
+training:
+  epochs: 100
+  lr: 0.0002591559385684112
+  weight_decay: 1.2329152047046306e-05
+  scheduler: cosine
+  warmup_epochs: 1
+  warmup_unit: step
+  grad_clip_norm: 1.0
+  early_stopping_patience: 15
+  save_every_n_epochs: 2
+  select_metric: loss
+  spike_log: true

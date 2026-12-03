@@ -146,6 +146,7 @@ class MTSJEPA(AnomalyDetectionModel):
         ac_h0: bool = False,
         ac_h0_weight: float = 1.0,
         ac_score_query: str = "h1",
+        ac_target_groups: list[str] | None = None,
     ):
         super().__init__(num_features, window_length)
         assert window_length % patch_length == 0, \
@@ -419,6 +420,33 @@ class MTSJEPA(AnomalyDetectionModel):
             self.register_buffer("ac_rn_scale", torch.tensor(ac_recon_norm["scale"], dtype=torch.float32), persistent=False)
         self._init_ac_stage2(ac_var_head, ac_heads, ac_head_weight, ac_head_seed, ac_inv_sg, embed_dim)
         self._init_ac_h0(ac_h0, ac_h0_weight, ac_score_query, ac_head_seed, embed_dim)
+        self._init_ac_targets(ac_target_groups)
+
+    def _init_ac_targets(self, target_groups):
+        """ac_target_groups (opt-in, Hydra branches, Vault Training/entwurf_hydra 2): only the tokens of these groups are
+        prediction targets (JEPA loss, same-patch loss, variance head, score, validation statistics: ac_valid) and only
+        their channels enter the reconstruction loss and the reconstruction score; the other groups stay context or
+        action input. None or all groups = unchanged behaviour."""
+        self.ac_target_groups = list(target_groups) if target_groups else None
+        self.ac_tgt_on = False
+        if not self.ac_target_groups:
+            return
+        if not getattr(self, "ac", False):
+            raise ValueError("ac_target_groups needs ac")
+        unknown = [g for g in self.ac_target_groups if g not in self.group_names]
+        if unknown:
+            raise ValueError(f"ac_target_groups: unknown groups {unknown}")
+        if set(self.ac_target_groups) == set(self.group_names):
+            return
+        self.ac_tgt_on = True
+        tg = torch.tensor([g in self.ac_target_groups for g in self.group_names])
+        self.register_buffer("ac_tgt_g", tg, persistent=False)
+        self.register_buffer("ac_valid", self.ac_valid & tg.view(1, 1, -1), persistent=False)
+        tf = torch.zeros(self.num_features, dtype=torch.bool)
+        for gi, g in enumerate(self.group_names):
+            if g in self.ac_target_groups:
+                tf[self.groups[gi]] = True
+        self.register_buffer("ac_tgt_f", tf, persistent=False)
 
     def _init_ac_h0(self, h0, weight, score_query, seed, embed_dim):
         """Same-patch query (horizon 0, opt-in; Vault Training/entwurf_mts_jepa_ac 16, approved Lasse 2026-11-30). The
@@ -695,9 +723,12 @@ class MTSJEPA(AnomalyDetectionModel):
         for k in range(self.ac_h):
             out[f"jepa_h{k + 1}"] = err[:, k][v[:, k]].mean().detach()
         if use_h0 and bool(hide.any()):  # same-patch query: only the group hidden in all patches (leak-free)
-            l0 = err0[hide].mean(); out["loss"] = out["loss"] + self.ac_h0_weight * l0; out["jepa_h0"] = l0.detach()
+            h0m = hide & self.ac_tgt_g.view(1, 1, -1) if getattr(self, "ac_tgt_on", False) else hide
+            l0 = err0[h0m].mean() if bool(h0m.any()) else err0.sum() * 0; out["loss"] = out["loss"] + self.ac_h0_weight * l0; out["jepa_h0"] = l0.detach()
         if self.recon_weight > 0 and self.training:
             se = (self.recon_from_pred(preds[:, 0]) - self.model_input(batch)).pow(2)[:, self.patch_length:]
+            if getattr(self, "ac_tgt_on", False):
+                se = se[:, :, self.ac_tgt_f]
             rec = se.mean(); out["loss"] = out["loss"] + self.recon_weight * rec; out["recon"] = rec.detach()
         if self.vc_weight > 0 and self.training:
             var, cov = self.vc_terms(batch)
@@ -726,6 +757,8 @@ class MTSJEPA(AnomalyDetectionModel):
             se = (se - self.ac_rn_med) / self.ac_rn_scale
         sc = torch.stack([se[:, :, getattr(self, f"gidx_{g}")].mean(-1) for g in range(G)], dim=-1)
         v = (torch.arange(N, device=batch.device) >= 1).view(1, N, 1).expand(B, N, G)
+        if getattr(self, "ac_tgt_on", False):
+            v = v & self.ac_tgt_g.view(1, 1, -1)
         if mask is not None:
             v = v & mask
         return sc, v

@@ -4,11 +4,13 @@ from .base import AnomalyDetectionModel
 from .rssm.model import RSSM
 from .mts_jepa.model import MTSJEPA
 from .hassler.model import HasslerBaseline
+from .hydra.model import Hydra
 
 _REGISTRY: dict[str, type[AnomalyDetectionModel]] = {
     "rssm": RSSM,
     "mts_jepa": MTSJEPA,
     "hassler": HasslerBaseline,
+    "hydra": Hydra,
 }
 
 
@@ -30,4 +32,4 @@ def build_model(
     )
 
 
-__all__ = ["AnomalyDetectionModel", "RSSM", "MTSJEPA", "HasslerBaseline", "build_model"]
+__all__ = ["AnomalyDetectionModel", "RSSM", "MTSJEPA", "HasslerBaseline", "Hydra", "build_model"]
