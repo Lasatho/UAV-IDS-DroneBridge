@@ -38,8 +38,10 @@ set -u; D=$1; EP=$2; shift 2; PY=../venv/bin/python; mkdir -p $D/runs
 for j in "$@"; do v4_args ${j%%:*} 1 > /dev/null || { echo "unknown model in $j"; exit 1; }; done
 log(){ echo "$(date "+%F %T") [v4] $*" >> $D/chain.log; }
 freemem(){ nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1; }
-ntrain(){ pgrep -fc "venv/bin/python train.py" || true; }
-njepa(){ pgrep -fa "venv/bin/python train.py" | grep -c "model.name=mts_jepa" || true; }
+top(){ for p in $(pgrep -f "venv/bin/python train.py"); do  # top-level trainings only, not their data loader workers
+  grep -q train.py /proc/$(ps -o ppid= -p $p | tr -d " ")/cmdline 2>/dev/null || tr "\0" " " < /proc/$p/cmdline; echo; done | grep train.py; }
+ntrain(){ top | wc -l; }
+njepa(){ top | grep -c "model.name=mts_jepa"; }
 job(){ local m=${1%%:*} s=${1##*:} e=$EP R=$D/runs/${1%%:*}_s${1##*:}
   [ $e = full ] && case $m in rssm_*) e=10;; jepa_*) e=5;; esac  # epoch rule v4 (fahrplan_einfrieren 7)
   mkdir -p $R; log "start $m seed $s epochs $e (free $(freemem) MiB)"
