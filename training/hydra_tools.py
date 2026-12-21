@@ -1,5 +1,5 @@
 """
-Hydra tools (Vault Training/entwurf_hydra 10-11).
+Hydra tools.
 
     python hydra_tools.py merge  <out.pt> <part1.pt> <part2.pt> ...   branch processes (train_branches) -> full Hydra
     python hydra_tools.py export <hydra.pt> <out_dir>                  one standalone checkpoint per branch
@@ -58,6 +58,7 @@ def export(path: str, out_dir: str) -> None:
         e = hy.export_branch(n)
         cfg = copy.deepcopy(ck["config"]); cfg["model"] = {"name": e["family"], e["family"]: e["config"]}
         cfg["columns"] = e["columns"]; cfg["hydra_branch"] = n; cfg["hydra_source"] = str(path)
+        cfg["hydra_targets"] = list(hy.targets[n]); cfg["hydra_family"] = e["family"]
         torch.save({"model": e["state"], "config": cfg, "epoch": ck.get("epoch")}, od / f"{n}.pt")
         print("exported", n, len(e["columns"]), "columns ->", od / f"{n}.pt")
 
@@ -109,6 +110,8 @@ class NormView:
     def transform(self, x):
         return (x - self.mean) / self.std
 
+    __call__ = transform  # as data.preprocessing.Normalizer
+
     def inverse(self, x):
         return x * self.std + self.mean
 
@@ -120,6 +123,45 @@ def select_columns(cfg: dict, ds: dict, norm):
         return ds, norm
     sel = [list(norm.columns).index(c) for c in cols]
     return {k: ColumnView(v, sel) for k, v in ds.items()}, NormView(norm, np.array(sel))
+
+
+# ----------------------------------------------------------------------
+# Branch score of an exported branch (columns as Hydra.score_columns)
+# ----------------------------------------------------------------------
+
+class _ScoreShim:
+    """Minimal stand-in for Hydra so that Hydra._rssm_columns / _jepa_columns run on an exported branch model
+    unchanged (same code, so the columns equal Hydra.score_columns of that branch)."""
+
+    def __init__(self, family):
+        self.family = family
+
+    def _has_heads(self, b):
+        from models.hydra.model import Hydra
+        return Hydra._has_heads(self, b)
+
+
+def is_branch(cfg: dict) -> bool:
+    return bool(cfg.get("hydra_branch"))
+
+
+def branch_column_names(cfg: dict, model) -> list[str]:
+    """Names of the raw score columns of an exported branch, as Hydra.column_names() for this branch."""
+    n = cfg["hydra_branch"]; sh = _ScoreShim(cfg["hydra_family"]); out = []
+    for g in cfg["hydra_targets"]:
+        out += [f"{n}/{g}/step", f"{n}/{g}/hidden"]
+    if sh._has_heads(model):
+        out.append(f"{n}/inv")
+    return out
+
+
+@torch.no_grad()
+def branch_score_columns(cfg: dict, model, x: torch.Tensor) -> torch.Tensor:
+    """Raw score columns (B, C) of an exported branch on its own columns (x = window restricted to cfg["columns"])."""
+    from models.hydra.model import Hydra
+    sh = _ScoreShim(cfg["hydra_family"])
+    f = Hydra._rssm_columns if cfg["hydra_family"] == "rssm" else Hydra._jepa_columns
+    return torch.stack(f(sh, model, x, list(cfg["hydra_targets"])), dim=1)
 
 
 if __name__ == "__main__":

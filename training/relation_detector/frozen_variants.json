@@ -1,0 +1,155 @@
+{
+ "rssm": {
+  "variant": "V1",
+  "epoch": 10,
+  "seeds": [
+   1,
+   2,
+   3
+  ],
+  "head_branches": [
+   "pos",
+   "imu",
+   "servo",
+   "ctrlrev",
+   "ctrl"
+  ],
+  "branches": {
+   "pos": {
+    "source": "rssm_ac2",
+    "columns": [
+     "GLOBAL_POSITION_INT:pos",
+     "GLOBAL_POSITION_INT:rest",
+     "GPS_RAW_INT:pos",
+     "GPS_RAW_INT:rest"
+    ]
+   },
+   "imu": {
+    "source": "rssm_ac2",
+    "columns": [
+     "RAW_IMU"
+    ]
+   },
+   "servo": {
+    "source": "rssm_ac2",
+    "columns": [
+     "SERVO_OUTPUT_RAW"
+    ]
+   },
+   "ctrlrev": {
+    "source": "hydra_branch_ctrlrev",
+    "columns": [
+     "ctrlrev/NAV_CONTROLLER_OUTPUT/step",
+     "ctrlrev/NAV_CONTROLLER_OUTPUT/hidden"
+    ]
+   },
+   "radio": {
+    "source": "rssm_hydra",
+    "columns": [
+     "radio/radio_up/step",
+     "radio/radio_up/hidden",
+     "radio/radio_down/step",
+     "radio/radio_down/hidden"
+    ]
+   },
+   "open": {
+    "source": "rssm_hydra",
+    "columns": [
+     "open/GLOBAL_POSITION_INT/step",
+     "open/GLOBAL_POSITION_INT/hidden",
+     "open/GPS_RAW_INT/step",
+     "open/GPS_RAW_INT/hidden",
+     "open/RAW_IMU/step",
+     "open/RAW_IMU/hidden",
+     "open/SCALED_PRESSURE/step",
+     "open/SCALED_PRESSURE/hidden",
+     "open/SERVO_OUTPUT_RAW/step",
+     "open/SERVO_OUTPUT_RAW/hidden"
+    ]
+   },
+   "kopf": {
+    "source": "relation_head",
+    "columns": [
+     "step/all",
+     "hidden/all"
+    ],
+    "norm": "T2 calibration windows"
+   }
+  }
+ },
+ "mts_jepa": {
+  "variant": "V2",
+  "epoch": 5,
+  "seeds": [
+   44,
+   45,
+   46
+  ],
+  "head_branches": [
+   "pos",
+   "imu",
+   "servo",
+   "ctrl"
+  ],
+  "branches": {
+   "pos": {
+    "source": "mts_jepa_ac2",
+    "columns": [
+     "GLOBAL_POSITION_INT",
+     "GPS_RAW_INT"
+    ]
+   },
+   "servo": {
+    "source": "mts_jepa_c",
+    "columns": [
+     "SERVO_OUTPUT_RAW"
+    ]
+   },
+   "radio": {
+    "source": "mts_jepa_hydra",
+    "columns": [
+     "radio/radio_up/step",
+     "radio/radio_up/hidden",
+     "radio/radio_down/step",
+     "radio/radio_down/hidden"
+    ]
+   },
+   "open": {
+    "source": "mts_jepa_hydra",
+    "columns": [
+     "open/GLOBAL_POSITION_INT/step",
+     "open/GLOBAL_POSITION_INT/hidden",
+     "open/GPS_RAW_INT/step",
+     "open/GPS_RAW_INT/hidden",
+     "open/RAW_IMU/step",
+     "open/RAW_IMU/hidden",
+     "open/SCALED_PRESSURE/step",
+     "open/SCALED_PRESSURE/hidden",
+     "open/SERVO_OUTPUT_RAW/step",
+     "open/SERVO_OUTPUT_RAW/hidden",
+     "open/inv"
+    ]
+   },
+   "kopf": {
+    "source": "relation_head",
+    "columns": [
+     "step/all",
+     "hidden/all"
+    ],
+    "norm": "T2 calibration windows"
+   }
+  }
+ },
+ "window_level": {
+  "calibration": "empirical p per branch on T2 windows",
+  "score": "-log10(min_b p_b)",
+  "threshold": "1 % of T2 windows"
+ },
+ "mission_level": {
+  "stage": "mgpd0",
+  "combination": "Bonferroni over branches",
+  "start": "S-A",
+  "length_correction": null,
+  "false_alarm_target": 0.05
+ }
+}
