@@ -5,6 +5,8 @@ ending >= 30 s; per window the mean |GLOBAL_POSITION_INT.vz|. Sources:
                         base model (group scores, RSSM position split, consistency set GLOBAL_POSITION_INT+GPS_RAW_INT)
   TAG=HEAD.pt, TAG starting KOPF: relation head of head_fit.py, columns step/hidden of the heads all, H_out, Z_out,
                         computed from the error traces of the head branches
+  BASE...=ckpt          no model: raw-channel comparison methods (baselines.py); the checkpoint only gives the data
+                        config and the normalizer (needs scikit-learn on PYTHONPATH)
   --data-ck P           missions, normalizer and disturbances from this checkpoint config (whole Hydra)
   --limit N             only the first N missions per split and N per synthetic type (checks only)
   --attacks I.json      attack missions of attack_intervals.py instead of the normal val/test missions and synthetic
@@ -27,7 +29,7 @@ from models import build_model
 assert not torch.cuda.is_available(), "run with CUDA_VISIBLE_DEVICES="
 torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4"))); dev = torch.device("cpu")
 tag, ckp = sys.argv[1].split("=", 1); out = Path(sys.argv[2]); STRIDE = 32; NMIS = 20; SCALES = [1.0, 2.0]
-OPT = dict(zip(sys.argv[3::2], sys.argv[4::2])); DATA_CK = OPT.get("--data-ck", ""); LIMIT = int(OPT.get("--limit", 0)); KOPF = tag.startswith("KOPF")
+OPT = dict(zip(sys.argv[3::2], sys.argv[4::2])); DATA_CK = OPT.get("--data-ck", ""); LIMIT = int(OPT.get("--limit", 0)); KOPF = tag.startswith("KOPF"); BASE = tag.startswith("BASE")
 ATT = json.load(open(OPT["--attacks"])) if "--attacks" in OPT else None; REFD = OPT.get("--ref-dump", "")
 assert set(OPT) <= {"--data-ck", "--limit", "--attacks", "--ref-dump"} and (ATT is None) == (not REFD), "options (--attacks and --ref-dump only together)"
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import head_lib as DL
@@ -44,7 +46,7 @@ if ATT is not None:  # attack missions as a further split with the normalizer of
     ds = {**ds, "attack": TelemetryWindowDataset([np.load(cdir / f"{k}.npy", mmap_mode="r") for k in amis], amis, int(dc["window_length"]), int(dc["window_stride"]), norm)}
 ds, norm = HT.select_columns(dcfg, ds, norm)
 L, fr = int(dc["window_length"]), float(dc["resample_freq_hz"]); cols = list(norm.columns); names, groups = TM.channel_groups(cols)
-name = "kopf" if KOPF else cfg["model"]["name"]; HY = name == "hydra"; BR = (not KOPF) and HT.is_branch(cfg)
+name = "kopf" if KOPF else "base" if BASE else cfg["model"]["name"]; HY = name == "hydra"; BR = not (KOPF or BASE) and HT.is_branch(cfg)
 if KOPF:
     HB = []
     for sp in hd["ck"]:
@@ -53,10 +55,11 @@ if KOPF:
         mb = build_model(nb, num_features=len(selb), window_length=int(cb["data"]["window_length"]), model_cfg=cb["model"][nb]); mb.load_state_dict(ckb["model"]); mb.eval()
         HB.append((mb, nb, selb, nmb, grb, list(cb["hydra_targets"])))
     HS = {f"{pp}/{hn}": DL.head_score(hd["heads"][f"{pp}/{hn}"]) for hn in ("all", "H_out", "Z_out") for pp in ("step", "hidden")}
+elif BASE: import baselines as BL; bl = BL.Baselines(ds["train"], norm, L, fr, STRIDE)
 elif HY: m = HT._hydra_from_cfg(cfg)
 elif BR: m = build_model(name, num_features=len(cfg["columns"]), window_length=L, model_cfg=cfg["model"][name])
 else: m = build_model(name, num_features=len(cols), window_length=L, model_cfg=cfg["model"][name])
-if not KOPF: m.load_state_dict(ck["model"]); m.eval()
+if not (KOPF or BASE): m.load_state_dict(ck["model"]); m.eval()
 
 
 @torch.no_grad()
@@ -104,6 +107,7 @@ if KOPF:
             trs = [DL.traces(mb, nb, np.ascontiguousarray(X[i:i + 256][:, :, selb]), nmb, grb, tg) for (mb, nb, selb, nmb, grb, tg) in HB]
             st = {pp: DL.stats(DL.joint(trs, pp)[0]) for pp in ("step", "hidden")}; out.append(np.stack([HS[k_](st[k_.split("/")[0]]) for k_ in CN], 1))
         return np.concatenate(out).astype(np.float32)
+elif BASE: CN, SC = bl.names, bl.window_scores
 elif BR:
     CN = list(HT.branch_column_names(cfg, m)); SUB = [cols.index(c) for c in cfg["columns"]]
     @torch.no_grad()
@@ -145,6 +149,7 @@ def add(key, split, x, extra=None):
     x = np.asarray(x, np.float32); xn = norm(x)
     d = {"split": split, "t_end": ((st + L - 1) / fr).astype(np.float32), "cols": SC(np.stack([xn[s:s + L] for s in st])),
          "vz": np.array([np.abs(x[s:s + L, CVZ]).mean() for s in st], np.float32)}
+    if BASE: d["cols"][:, bl.cusum_cols] = bl.cusum_scores(xn, x, st + L - 1)  # needs the whole mission, NaN in window_scores
     if extra: d.update(extra)
     M[key] = d
 
@@ -165,7 +170,7 @@ if ATT is not None:
         if len(dd.missions[j]) != i["steps"]: print("ATTACK FAIL length", k); sys.exit(3)
         add(f"{i['type']}:{k}", i["type"], dd.missions[j], {"a0": i["a0"], "a1": i["a1"], "variant": i["variant"]})
         if c % 200 == 0: print(tag, "attack", c, f"{time.time() - t00:.0f} s", flush=True)
-    bad = [k for k, d in M.items() if not np.array_equal(np.isfinite(d["cols"]).all(0), np.isfinite(Str).all(0))]
+    bad = [k for k, d in M.items() if not np.array_equal(np.isfinite(d["cols"]).all(0), np.isfinite(Str).all(0) | (np.isin(np.arange(len(CN)), bl.cusum_cols) if BASE else False))]
     meta = {"tag": tag, "ck": ckp, "data_ck": DATA_CK, "ref_dump": REFD, "attacks": OPT["--attacks"], "model": name, "hydra": HY, "columns": CN, "train_cols": Str, "train_vz": vtr, "stride": STRIDE,
             "L": L, "freq": fr, "tooltest": diff, "tooltest_ref": dev_, "not_scored": sorted(set(ATT) - {k.split(":", 1)[1] for k in M}), "nonfinite": bad, "sec": time.time() - t00}
     out.mkdir(parents=True, exist_ok=True); pickle.dump({"meta": meta, "missions": M}, open(out / f"{tag}.pkl", "wb"))
