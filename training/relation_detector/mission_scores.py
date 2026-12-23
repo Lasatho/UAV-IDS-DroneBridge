@@ -7,20 +7,29 @@ ending >= 30 s; per window the mean |GLOBAL_POSITION_INT.vz|. Sources:
                         computed from the error traces of the head branches
   --data-ck P           missions, normalizer and disturbances from this checkpoint config (whole Hydra)
   --limit N             only the first N missions per split and N per synthetic type (checks only)
+  --attacks I.json      attack missions of attack_intervals.py instead of the normal val/test missions and synthetic
+                        segments: split = attack type, extra fields a0, a1 (attack interval, s) and variant; needs the
+                        cache written by attack_intervals.py
+  --ref-dump P.pkl      with --attacks: dump of the same source on the normal missions (without --attacks); its columns
+                        are recomputed on 3 val and 3 test missions and must agree (<= 1e-5), so that the calibration
+                        on that dump applies to the attack scores
 Check: on one val mission the columns from the mission path equal the columns on the dataset windows (<= 1e-5),
 and every synthetic disturbance changes only its channels inside its segment (selftest).
-usage: mission_scores.py TAG=CKPT OUT_DIR [--data-ck P] [--limit N]"""
+usage: mission_scores.py TAG=CKPT OUT_DIR [--data-ck P] [--limit N] [--attacks I.json --ref-dump P.pkl]"""
 import os, sys, json, pickle, time, numpy as np, torch
 from pathlib import Path
 T = Path(__file__).resolve().parents[1]; sys.path.insert(0, str(T))
 import hydra_tools as HT, tune_metric as TM
 from data import build_window_index
-from data.dataset import build_datasets
+from data.dataset import TelemetryWindowDataset, _cache_dir, _source_key, build_datasets
+from data.features import get_feature_columns
 from models import build_model
 assert not torch.cuda.is_available(), "run with CUDA_VISIBLE_DEVICES="
 torch.set_num_threads(int(os.environ.get("OMP_NUM_THREADS", "4"))); dev = torch.device("cpu")
 tag, ckp = sys.argv[1].split("=", 1); out = Path(sys.argv[2]); STRIDE = 32; NMIS = 20; SCALES = [1.0, 2.0]
 OPT = dict(zip(sys.argv[3::2], sys.argv[4::2])); DATA_CK = OPT.get("--data-ck", ""); LIMIT = int(OPT.get("--limit", 0)); KOPF = tag.startswith("KOPF")
+ATT = json.load(open(OPT["--attacks"])) if "--attacks" in OPT else None; REFD = OPT.get("--ref-dump", "")
+assert set(OPT) <= {"--data-ck", "--limit", "--attacks", "--ref-dump"} and (ATT is None) == (not REFD), "options (--attacks and --ref-dump only together)"
 sys.path.insert(0, str(Path(__file__).resolve().parent)); import head_lib as DL
 SETS = [["GLOBAL_POSITION_INT", "GPS_RAW_INT"]]
 t00 = time.time(); ck = torch.load(ckp, map_location="cpu", weights_only=False)
@@ -28,7 +37,12 @@ if KOPF: hd = ck; ck = torch.load(DATA_CK, map_location="cpu", weights_only=Fals
 cfg = ck["config"]; dcfg = torch.load(DATA_CK, map_location="cpu", weights_only=False)["config"] if DATA_CK else cfg; dc = dict(dcfg["data"])
 for k in ("dataset_dir", "telemetry_dir", "network_dir", "mission_manifest", "split_file"):
     if dc.get(k): dc[k] = str((T / dc[k]).resolve())
-ds, norm = build_datasets(dc); ds, norm = HT.select_columns(dcfg, ds, norm)
+ds, norm = build_datasets(dc)
+if ATT is not None:  # attack missions as a further split with the normalizer of the training missions
+    cdir = _cache_dir(Path(dc["dataset_dir"]), float(dc["resample_freq_hz"]), get_feature_columns(dc["features"], dc.get("heading_repr", "linear")), dc.get("time_axis", "sample"),
+                      _source_key(dc), dc.get("position_repr", "abs"), dc.get("heading_repr", "linear")); amis = sorted(ATT)
+    ds = {**ds, "attack": TelemetryWindowDataset([np.load(cdir / f"{k}.npy", mmap_mode="r") for k in amis], amis, int(dc["window_length"]), int(dc["window_stride"]), norm)}
+ds, norm = HT.select_columns(dcfg, ds, norm)
 L, fr = int(dc["window_length"]), float(dc["resample_freq_hz"]); cols = list(norm.columns); names, groups = TM.channel_groups(cols)
 name = "kopf" if KOPF else cfg["model"]["name"]; HY = name == "hydra"; BR = (not KOPF) and HT.is_branch(cfg)
 if KOPF:
@@ -134,6 +148,28 @@ def add(key, split, x, extra=None):
     if extra: d.update(extra)
     M[key] = d
 
+
+if ATT is not None:
+    rd = pickle.load(open(REFD, "rb")); dev_ = 0.0
+    if rd["meta"]["columns"] != CN or rd["meta"]["L"] != L or rd["meta"]["stride"] != STRIDE: print("REF FAIL columns or windows"); sys.exit(3)
+    for split in ("val", "test"):
+        for j in range(3):
+            k = f"{split}:{ds[split].mission_ids[j]}"; add(k, split, ds[split].missions[j]); q = M.pop(k); e = rd["missions"][k]
+            if not np.array_equal(q["t_end"], e["t_end"]) or not np.array_equal(np.isnan(q["cols"]), np.isnan(e["cols"])): print("REF FAIL", k); sys.exit(3)
+            dev_ = max(dev_, float(np.nanmax(np.abs(q["cols"] - e["cols"]))))
+    print(tag, "TOOLTEST columns on normal missions vs reference dump: max diff", dev_, flush=True)
+    if not dev_ <= 1e-5: sys.exit(3)
+    dd = ds["attack"]
+    for c, j in enumerate(range(len(dd.missions))):
+        k = dd.mission_ids[j]; i = ATT[k]
+        if len(dd.missions[j]) != i["steps"]: print("ATTACK FAIL length", k); sys.exit(3)
+        add(f"{i['type']}:{k}", i["type"], dd.missions[j], {"a0": i["a0"], "a1": i["a1"], "variant": i["variant"]})
+        if c % 200 == 0: print(tag, "attack", c, f"{time.time() - t00:.0f} s", flush=True)
+    bad = [k for k, d in M.items() if not np.array_equal(np.isfinite(d["cols"]).all(0), np.isfinite(Str).all(0))]
+    meta = {"tag": tag, "ck": ckp, "data_ck": DATA_CK, "ref_dump": REFD, "attacks": OPT["--attacks"], "model": name, "hydra": HY, "columns": CN, "train_cols": Str, "train_vz": vtr, "stride": STRIDE,
+            "L": L, "freq": fr, "tooltest": diff, "tooltest_ref": dev_, "not_scored": sorted(set(ATT) - {k.split(":", 1)[1] for k in M}), "nonfinite": bad, "sec": time.time() - t00}
+    out.mkdir(parents=True, exist_ok=True); pickle.dump({"meta": meta, "missions": M}, open(out / f"{tag}.pkl", "wb"))
+    print(tag, "written", len(M), "attack missions, not scored (shorter than a window)", len(meta["not_scored"]), "nonfinite", len(bad), f"{meta['sec']:.0f} s ATTACK_SCORES_DONE", flush=True); sys.exit(0)
 
 for split in ("val", "test"):
     dd = ds[split]
