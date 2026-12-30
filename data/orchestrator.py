@@ -157,6 +157,11 @@ REST_HOLD_S = 2.0
 REST_TIMEOUT_S = 30.0
 UPRIGHT_ZACC_MAX = -900
 
+# Sends of a command, parameter or mission request until the vehicle confirms
+# it. At 5 % frame loss in each direction one exchange fails with ~10 %, all
+# five with ~1e-5.
+LINK_ATTEMPTS = 5
+
 # Child processes (tcpdump, telemetry logger, attack scripts) get this long
 # to exit after SIGTERM before they are killed.
 CHILD_STOP_TIMEOUT_S = 15.0
@@ -354,7 +359,7 @@ class Orchestrator:
         log.info(f"  Ground phase sim/wall {rtf:.2f} over {wall:.1f} s")
         return rtf
 
-    def arm(self, attempts: int = 3, timeout: float = 3.0):
+    def arm(self, attempts: int = LINK_ATTEMPTS, timeout: float = 3.0):
         """Force-arm and resend while no COMMAND_ACK arrives.
 
         The arm command can get lost on the link like SET_MODE (HP
@@ -391,6 +396,55 @@ class Orchestrator:
             0, 0, 0, 0, 0, 0, 0, 0
         )
 
+    def force_disarm(self, attempts: int = LINK_ATTEMPTS, timeout: float = 1.5) -> bool:
+        """Force-disarm and resend until a vehicle heartbeat reports disarmed."""
+        while self.conn.recv_match(blocking=False) is not None:
+            pass
+        for attempt in range(1, attempts + 1):
+            self.conn.mav.command_long_send(
+                self.conn.target_system,
+                self.conn.target_component,
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
+                0, 0, 21196, 0, 0, 0, 0, 0  # param2=21196 = force disarm
+            )
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                msg = self.conn.recv_match(type="HEARTBEAT", blocking=True,
+                                           timeout=0.5)
+                if (msg is not None
+                        and msg.get_srcSystem() == self.conn.target_system
+                        and msg.get_srcComponent() == self.conn.target_component
+                        and not msg.base_mode
+                        & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED):
+                    return True
+            log.warning(f"  Disarm not confirmed (attempt {attempt}/{attempts})")
+        return False
+
+    def _send_reboot(self, attempts: int = LINK_ATTEMPTS, settle: float = 20.0) -> bool:
+        """Reboot the SITL and resend while no COMMAND_ACK arrives.
+
+        A lost reboot command leaves no trace otherwise: the old SITL keeps
+        sending heartbeats and the next mission would start on its state. The
+        boot clock is no evidence, it follows the Gazebo time and goes on
+        across the reboot. A lost ACK only costs a second reboot.
+        """
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                self.force_disarm()  # an armed vehicle refuses the reboot
+            self.conn.mav.command_long_send(
+                self.conn.target_system,
+                self.conn.target_component,
+                mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
+                0, 1, 0, 0, 0, 0, 0, 0
+            )
+            if self._wait_for_ack(mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
+                                  timeout=3.0):
+                time.sleep(settle)
+                return True
+            log.warning(f"  Reboot not acknowledged (attempt {attempt}/{attempts})")
+        time.sleep(settle)
+        return False
+
     def set_params(self, params: dict):
         """Send PARAM_SET for each drone parameter and require confirmation.
 
@@ -404,7 +458,7 @@ class Orchestrator:
             pass
         for param_id, value in params.items():
             confirmed = None
-            for attempt in range(3):
+            for attempt in range(LINK_ATTEMPTS):
                 log.info(f"  PARAM_SET {param_id} = {value}")
                 self.conn.mav.param_set_send(
                     self.conn.target_system,
@@ -470,21 +524,29 @@ class Orchestrator:
         n = len(items)
         while self.conn.recv_match(blocking=False) is not None:
             pass
-        self.conn.mav.mission_count_send(
-            self.conn.target_system,
-            self.conn.target_component,
-            n
-        )
+        send_count = lambda: self.conn.mav.mission_count_send(
+            self.conn.target_system, self.conn.target_component, n)
+        send_count()
 
+        # Answer requests until the ACK: a lost item is requested again, also
+        # the last one. The vehicle does not repeat a lost MISSION_COUNT.
         uploaded = set()
-        deadline = time.time() + 30
-        while len(uploaded) < n and time.time() < deadline:
+        deadline = time.time() + 40
+        last_request = time.time()
+        while time.time() < deadline:
             msg = self.conn.recv_match(
-                type=["MISSION_REQUEST", "MISSION_REQUEST_INT"],
-                blocking=True, timeout=5.0
+                type=["MISSION_REQUEST", "MISSION_REQUEST_INT", "MISSION_ACK"],
+                blocking=True, timeout=2.0
             )
             if msg is None:
+                if not uploaded:
+                    send_count()
+                elif time.time() - last_request > 10.0:
+                    return None
                 continue
+            if msg.get_type() == "MISSION_ACK":
+                return msg
+            last_request = time.time()
             seq = msg.seq
             if seq >= n:
                 break
@@ -507,11 +569,9 @@ class Orchestrator:
             )
             uploaded.add(seq)
 
-        return self.conn.recv_match(
-            type="MISSION_ACK", blocking=True, timeout=10.0
-        )
+        return None
 
-    def _read_mission_msg(self, send, mtype: str, check, tries: int = 3):
+    def _read_mission_msg(self, send, mtype: str, check, tries: int = LINK_ATTEMPTS):
         """Send a mission request and wait for the matching reply."""
         for _ in range(tries):
             send()
@@ -667,7 +727,7 @@ class Orchestrator:
             for row in rows:
                 writer.writerow(row)
 
-    def set_mode(self, mode: str, attempts: int = 3, timeout: float = 3.0):
+    def set_mode(self, mode: str, attempts: int = LINK_ATTEMPTS, timeout: float = 3.0):
         """Set the flight mode and confirm it via the vehicle heartbeat.
 
         A single SET_MODE can get lost on the link without any reply from
@@ -1224,12 +1284,7 @@ class Orchestrator:
         (failsafe hold) would otherwise refuse the reboot, and the pose
         reset must not teleport a powered vehicle.
         """
-        self.conn.mav.command_long_send(
-            self.conn.target_system,
-            self.conn.target_component,
-            mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
-            0, 0, 21196, 0, 0, 0, 0, 0  # param2=21196 = force disarm
-        )
+        self.force_disarm()
         # After a timeout in the air the disarmed vehicle falls and tumbles;
         # set_pose keeps the model's velocity, so a reset before it lies
         # still can leave it on its back (Befund 34, 2026-10-26).
@@ -1238,13 +1293,8 @@ class Orchestrator:
         self.reset_vehicle_pose()
         time.sleep(1)
         log.info("[+] Rebooting SITL...")
-        self.conn.mav.command_long_send(
-            self.conn.target_system,
-            self.conn.target_component,
-            mavutil.mavlink.MAV_CMD_PREFLIGHT_REBOOT_SHUTDOWN,
-            0, 1, 0, 0, 0, 0, 0, 0
-        )
-        time.sleep(20)
+        if not self._send_reboot():
+            log.warning("[?] SITL reboot not confirmed")
         self.conn = mavutil.mavlink_connection(self.connection)
         if not self._bind_vehicle_heartbeat():
             log.warning("[?] Only phantom heartbeat after reboot — retrying bind")
