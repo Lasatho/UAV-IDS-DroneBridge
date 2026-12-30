@@ -203,6 +203,11 @@ ONBOARD_PCAP_IFACE = os.environ.get("ONBOARD_PCAP_IFACE", ONBOARD_PCAP_IFACE)
 GCS_PCAP_IFACE = os.environ.get("GCS_PCAP_IFACE", "hwsim0")
 GCS_TELEMETRY_CONNECTION = os.environ.get("GCS_TELEMETRY_CONNECTION", "udpin:127.0.0.1:14553")
 ATTACK_IFACE = os.environ.get("ATTACK_IFACE", "")
+# Sending interfaces of vehicle and ground station: link_loss.py acts on them
+# if the mission's meta file has a "link_loss" entry.
+LINK_IFACES = os.environ.get(
+    "LINK_IFACES", f"{ONBOARD_PCAP_IFACE},{ONBOARD_PCAP_IFACE[:-1]}1")
+LINK_LOSS_DIR = "link_loss"
 RADIO_FREQ_MHZ = int(os.environ.get("RADIO_FREQ_MHZ", "2437"))
 FLAG_SUFFIX = f"_{INSTANCE}" if INSTANCE else ""
 PAUSE_FLAG = ".pause_orchestrator" + FLAG_SUFFIX
@@ -972,7 +977,8 @@ class Orchestrator:
 
         while time.time() < deadline and self.keep_running:
             msg = self.conn.recv_match(
-                type=["STATUSTEXT", "MISSION_ITEM_REACHED", "HEARTBEAT",
+                type=["STATUSTEXT", "MISSION_ITEM_REACHED", "MISSION_CURRENT",
+                      "HEARTBEAT",
                       "GLOBAL_POSITION_INT", "RAW_IMU"],
                 blocking=True, timeout=2.0
             )
@@ -1024,6 +1030,19 @@ class Orchestrator:
                     if last_seq > 0 and msg.seq == last_seq:
                         mission_complete = True
                     log.info(f"  WP {msg.seq} reached ({len(reached)} total)")
+
+                elif mtype == "MISSION_CURRENT":
+                    # MISSION_ITEM_REACHED and its STATUSTEXT are sent once,
+                    # back to back, and one outage loses both. MISSION_CURRENT
+                    # is repeated: in AUTO, item N active means N-1 is done.
+                    if (mode == "AUTO" and was_airborne and disarm_time is None
+                            and msg.get_srcSystem() != 0
+                            and msg.seq > 1 and msg.seq - 1 not in reached):
+                        reached.add(msg.seq - 1)
+                        if first_wp_time is None:
+                            first_wp_time = now
+                        log.info(f"  WP {msg.seq - 1} reached (MISSION_CURRENT, "
+                                 f"{len(reached)} total)")
 
                 elif mtype == "STATUSTEXT":
                     text = msg.text.strip()
@@ -1159,7 +1178,8 @@ class Orchestrator:
                     attack_type: str = "none", attack_start: float = None,
                     attack_end: float = None, waypoints_reached: list = None,
                     mission_success: bool = False, attack_variant: str = None,
-                    flight: dict = None, wind: dict = None, notes: str = ""):
+                    flight: dict = None, wind: dict = None, notes: str = "",
+                    link_loss: dict = None):
         flight = flight or {}
         label = {
             "run_id": run_id,
@@ -1181,6 +1201,7 @@ class Orchestrator:
             "landed_by_orchestrator": flight.get("landed_by_orchestrator", False),
             "flipped_disarmed": flight.get("flipped_disarmed", False),
             "wind": wind,
+            "link_loss": link_loss,
             "instance": INSTANCE or None,
             "radio_freq_mhz": RADIO_FREQ_MHZ,
             "notes": notes
@@ -1347,13 +1368,30 @@ class Orchestrator:
         log.warning("  Vehicle not airborne.")
         return False
 
+    def start_link_loss(self, mission_id: str, loss: dict) -> subprocess.Popen:
+        """Frame loss of this mission; raises if tc cannot be applied."""
+        out = self.output_dir / LINK_LOSS_DIR
+        out.mkdir(exist_ok=True)
+        proc = subprocess.Popen(
+            ["python3", "link_loss.py", "--interfaces", LINK_IFACES,
+             "--iid-pct", str(loss["iid_pct"]),
+             "--outage-pct", str(loss["outage_pct"]),
+             "--cap-s", str(loss["cap_s"]), "--seed", str(loss["seed"]),
+             "--log", str(out / f"{mission_id}.csv")])
+        time.sleep(1)
+        if proc.poll() is not None:
+            raise RuntimeError(f"link_loss.py exited with {proc.returncode}")
+        log.info(f"[+] Link loss on {LINK_IFACES}: {loss}")
+        return proc
+
     def archive_run(self, mission_id: str, dest: Path):
         """Move pcap, telemetry, wind series and label of a run to dest so
         the re-flight does not mix with it."""
         dest.mkdir(parents=True, exist_ok=True)
         files = [self.output_dir / "pcap" / f"{mission_id}.pcap",
                  self.output_dir / "wind" / f"{mission_id}_wind.csv",
-                 self.output_dir / "phase_labels" / f"{mission_id}.json"]
+                 self.output_dir / "phase_labels" / f"{mission_id}.json",
+                 self.output_dir / LINK_LOSS_DIR / f"{mission_id}.csv"]
         files += sorted((self.output_dir / "telemetry").glob(f"{mission_id}_*.csv"))
         for sub, pattern in ((ONBOARD_TELEMETRY_DIR, f"{mission_id}_*.csv"),
                              (ONBOARD_PCAP_DIR, f"{mission_id}.pcap")):
@@ -1386,6 +1424,10 @@ class Orchestrator:
         with open(meta_path, "r") as f:
             meta = json.load(f)
 
+        link_loss = meta.get("link_loss")
+        loss_proc = None
+        loss_died = False
+
         # Start capture
         tcpdump_proc = self.start_tcpdump(mission_id)
         tcpdump_onboard_proc = self.start_tcpdump(mission_id, ONBOARD_PCAP_IFACE, ONBOARD_PCAP_DIR)
@@ -1408,6 +1450,8 @@ class Orchestrator:
         degraded = False
 
         try:
+            if link_loss:
+                loss_proc = self.start_link_loss(mission_id, link_loss)
             self.zero_wind()
             clock0 = getattr(self, "_ground_clock0", None) or self.sim_clock()
             self._ground_clock0 = None
@@ -1523,6 +1567,9 @@ class Orchestrator:
                 self.stop_wind()
             except Exception as e:
                 log.error(f"  Could not reset wind: {e}")
+            if loss_proc is not None:
+                loss_died = loss_proc.poll() is not None
+                stop_process(loss_proc, "link loss")
             stop_process(tcpdump_proc, "tcpdump")
             stop_process(tcpdump_onboard_proc, "on-board tcpdump")
             stop_process(telemetry_proc, "telemetry logger")
@@ -1540,7 +1587,8 @@ class Orchestrator:
                              waypoints_reached=sorted(reached_wps),
                              mission_success=success,
                              attack_variant=attack_variant,
-                             flight=flight, wind=wind, notes=notes)
+                             flight=flight, wind=wind, notes=notes,
+                             link_loss=link_loss)
             # For attack runs a flight that got airborne and actually fired the
             # attack is valid data even if it never completed cleanly — the
             # failsafe/hold/termination is the attack effect, not a sim failure.
@@ -1551,6 +1599,9 @@ class Orchestrator:
                 run_valid = airborne and atk_start is not None
             else:
                 run_valid = success
+            if loss_died:
+                log.error("  link_loss.py ended during the mission")
+                run_valid = False
 
             crashed = str(flight.get("disarm_reason") or "").startswith("Crash")
             reflight = (run_attack_type == "none" and crashed
